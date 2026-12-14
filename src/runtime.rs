@@ -264,20 +264,23 @@ impl Tank {
     }
 }
 
-/// The message a right click reports (upstream `PumpState`, whose order is
-/// DONE, REDSTONE, ENERGY, FULL, WORKING; this port has no redstone gate).
+/// The message a right click reports (upstream `PumpState`, whose priority is
+/// DONE, REDSTONE, ENERGY, FULL, WORKING).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PumpState {
     Working,
     Full,
     Energy,
+    Redstone,
     Done,
 }
 
 impl PumpState {
-    pub fn of(scan: &Scan, max_range: i32, tank: &Tank, energy: i32) -> Self {
+    pub fn of(scan: &Scan, max_range: i32, tank: &Tank, energy: i32, signal: bool) -> Self {
         if scan.range > max_range {
             PumpState::Done
+        } else if signal {
+            PumpState::Redstone
         } else if energy <= 0 {
             PumpState::Energy
         } else if tank.amount > TANK_CAPACITY - BUCKET {
@@ -400,7 +403,7 @@ mod tests {
             );
             assert_eq!(scan.current, None);
             assert_eq!(
-                PumpState::of(&scan, max_range, &Tank::EMPTY, 1000),
+                PumpState::of(&scan, max_range, &Tank::EMPTY, 1000, false),
                 PumpState::Done,
                 "range {max_range}: the pump reports the finished scan"
             );
@@ -523,28 +526,34 @@ mod tests {
     fn the_state_is_done_then_full_else_working() {
         let working = Scan::new();
         assert_eq!(
-            PumpState::of(&working, 64, &Tank::EMPTY, 1000),
+            PumpState::of(&working, 64, &Tank::EMPTY, 1000, false),
             PumpState::Working
         );
         let full = Tank::new("minecraft:water", TANK_CAPACITY - 999);
-        assert_eq!(PumpState::of(&working, 64, &full, 1000), PumpState::Full);
+        assert_eq!(
+            PumpState::of(&working, 64, &full, 1000, false),
+            PumpState::Full
+        );
         let mut done = Scan::new();
         next(&mut done, [0, 64, 0], 63, 0);
         for _ in 0..9 {
             next(&mut done, [0, 64, 0], 63, 0);
         }
-        assert_eq!(PumpState::of(&done, 0, &Tank::EMPTY, 1000), PumpState::Done);
+        assert_eq!(
+            PumpState::of(&done, 0, &Tank::EMPTY, 1000, false),
+            PumpState::Done
+        );
     }
 
     #[test]
     fn an_unpowered_pump_reports_the_energy_state() {
         let working = Scan::new();
         assert_eq!(
-            PumpState::of(&working, 64, &Tank::EMPTY, 0),
+            PumpState::of(&working, 64, &Tank::EMPTY, 0, false),
             PumpState::Energy
         );
         assert_eq!(
-            PumpState::of(&working, 64, &Tank::EMPTY, 1),
+            PumpState::of(&working, 64, &Tank::EMPTY, 1, false),
             PumpState::Working
         );
     }
@@ -556,11 +565,60 @@ mod tests {
         for _ in 0..9 {
             next(&mut done, [0, 64, 0], 63, 0);
         }
-        assert_eq!(PumpState::of(&done, 0, &Tank::EMPTY, 0), PumpState::Done);
+        assert_eq!(
+            PumpState::of(&done, 0, &Tank::EMPTY, 0, false),
+            PumpState::Done
+        );
         let working = Scan::new();
         let full = Tank::new("minecraft:water", TANK_CAPACITY - 999);
-        assert_eq!(PumpState::of(&working, 64, &full, 0), PumpState::Energy);
-        assert_eq!(PumpState::of(&working, 64, &full, 100), PumpState::Full);
+        assert_eq!(
+            PumpState::of(&working, 64, &full, 0, false),
+            PumpState::Energy
+        );
+        assert_eq!(
+            PumpState::of(&working, 64, &full, 100, false),
+            PumpState::Full
+        );
+    }
+
+    #[test]
+    fn a_signalled_pump_reports_the_redstone_state() {
+        let working = Scan::new();
+        assert_eq!(
+            PumpState::of(&working, 64, &Tank::EMPTY, 1000, true),
+            PumpState::Redstone
+        );
+        assert_eq!(
+            PumpState::of(&working, 64, &Tank::EMPTY, 1000, false),
+            PumpState::Working
+        );
+    }
+
+    #[test]
+    fn done_outranks_redstone_and_redstone_outranks_energy_and_full() {
+        let mut done = Scan::new();
+        next(&mut done, [0, 64, 0], 63, 0);
+        for _ in 0..9 {
+            next(&mut done, [0, 64, 0], 63, 0);
+        }
+        assert_eq!(
+            PumpState::of(&done, 0, &Tank::EMPTY, 1000, true),
+            PumpState::Done
+        );
+        let working = Scan::new();
+        let full = Tank::new("minecraft:water", TANK_CAPACITY - 999);
+        assert_eq!(
+            PumpState::of(&working, 64, &full, 0, true),
+            PumpState::Redstone
+        );
+        assert_eq!(
+            PumpState::of(&working, 64, &full, 100, true),
+            PumpState::Redstone
+        );
+        assert_eq!(
+            PumpState::of(&working, 64, &full, 100, false),
+            PumpState::Full
+        );
     }
 
     #[test]

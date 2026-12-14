@@ -181,12 +181,12 @@ fn pump_at(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) -> Option<Block
 }
 
 /// The state and tank a pump reports, as upstream's `PumpState` line and tank line.
-fn readout(nbt: &Compound, pos: Pos) -> (String, String) {
+fn readout(nbt: &Compound, pos: Pos, signal: bool) -> (String, String) {
     let scan = read_scan(nbt);
     let max_range = configured_range(nbt);
     let tank = read_tank(nbt);
     let energy = read_energy(nbt);
-    let state_line = match PumpState::of(&scan, max_range, &tank, energy) {
+    let state_line = match PumpState::of(&scan, max_range, &tank, energy, signal) {
         PumpState::Working => {
             let at = scan.current.unwrap_or([pos[0], pos[1] - 1, pos[2]]);
             format!(
@@ -200,6 +200,7 @@ fn readout(nbt: &Compound, pos: Pos) -> (String, String) {
         }
         PumpState::Full => "Internal tank is full.".to_string(),
         PumpState::Energy => "Insufficient energy.".to_string(),
+        PumpState::Redstone => "Not working due to redstone signal.".to_string(),
         PumpState::Done => "Done.".to_string(),
     };
     let tank_line = format!(
@@ -214,15 +215,16 @@ fn readout(nbt: &Compound, pos: Pos) -> (String, String) {
 }
 
 /// `/rangedpumps info`'s one-line summary of a pump.
-fn info_line(nbt: &Compound, pos: Pos) -> String {
+fn info_line(nbt: &Compound, pos: Pos, signal: bool) -> String {
     let scan = read_scan(nbt);
     let max_range = configured_range(nbt);
     let tank = read_tank(nbt);
     let energy = read_energy(nbt);
-    let label = match PumpState::of(&scan, max_range, &tank, energy) {
+    let label = match PumpState::of(&scan, max_range, &tank, energy, signal) {
         PumpState::Working => "working",
         PumpState::Full => "full",
         PumpState::Energy => "energy",
+        PumpState::Redstone => "redstone",
         PumpState::Done => "done",
     };
     let at = scan.current.unwrap_or([pos[0], pos[1] - 1, pos[2]]);
@@ -305,10 +307,13 @@ fn pump_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
     let pos = event.pos;
     let max_range = configured_range(&event.entity.nbt);
     let ticks = int(&event.entity.nbt, "ticks").unwrap_or(0).max(0) as u32;
-    // Upstream drains only from the WORKING state: an empty buffer is the ENERGY
-    // state and freezes the scan (the fluid push below still runs every tick).
+    // Upstream drains only from the WORKING state: a neighbour signal is the
+    // REDSTONE state and an empty buffer the ENERGY state; both freeze the scan
+    // (the fluid push below still runs every tick).
     let energy = read_energy(&event.entity.nbt);
-    if energy > 0
+    let signal = level.has_neighbor_signal(&*host, pos);
+    if !signal
+        && energy > 0
         && ticks.is_multiple_of(SPEED_TICKS)
         && let Some((min_y, _height)) = level.height(host)
     {
@@ -377,7 +382,8 @@ impl BlockPart for Pump {
         let level = in_place_level(host)?;
         let entity = pump_at(host, level, pos)?;
         let data = entity.data(host)?;
-        let (state_line, tank_line) = readout(&data, pos);
+        let signal = level.has_neighbor_signal(&*host, pos);
+        let (state_line, tank_line) = readout(&data, pos, signal);
         let player = host.player(event.click.player)?;
         let _ = player.tell(host, Text::literal(state_line));
         let _ = player.tell(host, Text::literal(tank_line));
@@ -487,7 +493,8 @@ impl Hooks for Mod {
                     feedback(host, "No Ranged Pump there.");
                     return Flow::Cancel;
                 };
-                feedback(host, &info_line(&data, pos));
+                let signal = level.has_neighbor_signal(&*host, pos);
+                feedback(host, &info_line(&data, pos, signal));
             }
             ["rangedpumps", "range"] => {
                 let Some(CommandArgumentValue::Integer(range)) = invocation.argument("range")

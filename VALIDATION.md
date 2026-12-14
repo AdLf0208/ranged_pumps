@@ -1,5 +1,25 @@
 # Validation
 
+## Redstone pause — version 0.2.4 (2026-12-14)
+
+Horizon **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`**, version **0.2.4**. Gate log:
+`ports/_shared/evidence/rangedpumps/redgate/gate-redstone.log` (upstream cites +
+measured harness signal route: lamp lit false->true->false via setblock apply/remove).
+
+| Check | Result |
+|---|---|
+| `cargo test` TDD red (forwarded) | fails: `PumpState::of` 4-vs-5 args / no `Redstone` variant (`sdk-test-red.log`) |
+| `cargo test` (forwarded) | **20 passed** — incl. `a_signalled_pump_reports_the_redstone_state`, `done_outranks_redstone_and_redstone_outranks_energy_and_full`; FE + scan-termination pins green |
+| fmt / clippy (forwarded) | exit 0 / exit 0, 0 warnings |
+| `cargo horizon-mod build` x2 (forwarded) | byte-identical (`cmp` clean) |
+| `rangedpumps.hmod` | **28,769 B**, SHA-256 `cd8820e502a30a8cb65e0c749061f0132608e3d3301e0cbfe82c8e6a328837af`, 20 entries (0.2.3: 28,528 B `2a238646…`) |
+| check / fits (forwarded) | 300 API items "Made for 7ec3f5b"; fits full-hash made for |
+| verify-sdk-package | 1/1 verified; runtime `ca4557da…` (0.2.3 `5c7737ef…` + Redstone state, recorded) |
+| e2e PASS (override lease, game `native-7ec3f5b-c2c496b8bd54`) | **PASS + EXIT:0** — A–I as 0.2.3; J signalled: source stays water, tank 0, **energy 500 untouched**, state `redstone`; signal removed: stone + water 1000 mB + **energy 400 FE** |
+| e2e SELFTEST_REDSTONE=1 | **FAIL + EXIT:1** — `expected state 'working', observed 'redstone'` |
+| e2e SELFTEST=1 / CONTROL | FAIL + EXIT:1 (FE flip `400 FE left of 500` / `unknown item rangedpumps:pump`) |
+| gates | check-slice exit 0; check-e2e-logs both forms exit 0 (23 / 13 logs ok) |
+
 ## FE gating — version 0.2.3 (2026-12-14)
 
 Horizon **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`**, mixins

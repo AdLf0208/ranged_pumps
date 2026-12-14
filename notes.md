@@ -497,6 +497,64 @@ the observed state. Fits machines tier, same End-arena harness, energy charged.
 
 Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
 
+## Redstone pause (0.2.4, 2026-12-14)
+
+Gate log first: `ports/_shared/evidence/rangedpumps/redgate/gate-redstone.log` (upstream
+clone read @ 13da16f, then deleted). Upstream: `PumpBlockEntity.java:231`
+`level.hasNeighborSignal(worldPosition)` -> REDSTONE state, priority DONE > REDSTONE >
+ENERGY > FULL > WORKING (`:228-241`), tick drains only from WORKING (`:87`); no config
+toggle exists (corrects the older gap note about a useRedstone default). Pin surface is
+the exact counterpart: `LevelRef::has_neighbor_signal` (game impl delegates to the
+engine SignalGetter, `mod_api_host.rs:750-753`); sibling precedent reads it the same way
+(`level.has_neighbor_signal(&*host, pos)`). Harness route measured before coding
+(`redgate/probe-signal-route.log`): adjacent `redstone_block` lights a lamp
+(`lit=false` -> `lit=true`), setblock air unlights it — apply/remove via setblock,
+no invented mechanism.
+
+Change (TDD red forwarded first): `PumpState::Redstone` between Done and Energy;
+`of(scan, max, tank, energy, signal)`; 2 new tests (20 total, FE + scan-termination
+pins green). Runtime sha256 `5c7737ef…` (0.2.3) -> `ca4557da…` (recorded). Glue: tick
+reads neighbour signal and freezes scan/drain while present (fluid push still runs,
+upstream parity); info/readout gain the `redstone` label and "Not working due to
+redstone signal." line. FE gate untouched.
+
+Proof (same build, game `native-7ec3f5b-c2c496b8bd54`, pin-built launcher override
+after fresh forwarded EXIT:7): phase J — FE-charged (500) pump + adjacent
+redstone_block: source stays `minecraft:water`, tank `0 mB`, energy **500 FE**
+untouched, state `redstone`; signal removed (setblock air): source ->
+`minecraft:stone`, tank `minecraft:water 1000 mB`, energy **400 FE**. Legs A–I from
+0.2.3 green in the same run. SELFTEST_REDSTONE=1 flips J alone: FAIL naming observed
+`'redstone'` EXIT:1; SELFTEST=1 (phase A FE flip) and CONTROL (unknown item) also
+FAIL EXIT:1. Arena floor extended to X0+20 for the J rig. Logs in
+`repin-7ec3f5b/e2e{,-selftest,-control,-selftest-redstone}.log` (0.2.3 legs kept as
+`e2e-0.2.3*.log`; labelled verdict recaps appended after the runs as before).
+
+Coverage: gap 2 (no redstone pause) **resolved**. Remaining gaps: per-block range vs
+config file (3–4), `useEnergy=false` fill mode (needs config, gap 4), neighbour-push
+charging exercised via setter only (named pair in FE section), no custom renderer (5).
+
+Changelog (0.2.4). Redstone pause landed: a neighbour redstone signal now pauses the
+pump in the redstone state (above insufficient-energy in priority, below done) with
+its FE buffer untouched, and removing the signal resumes the scan exactly where it
+stopped. Info and readout lines gain the redstone state. Nothing else changes.
+
+**Publishable: yes** (orchestrator publishes as an Update; this slice does not publish).
+Gates fresh: check-slice exit 0; check-e2e-logs both forms exit 0 (23 / 13 logs);
+verify-sdk-package 1/1.
+
+### Next slice
+
+Config file surface (gaps 3–4 together): move range/speed/tank/energy defaults
+(still constants in `runtime.rs`, per-block range) behind the SDK config route if
+one exists at this pin, else record the precise blocker. Gate first: typed config
+read/write surfaces in the 7ec3f5b SDK + how a server config reaches a block
+entity tick. Assertion if expressible: set range/speed via config in a fresh world,
+pump reports and obeys it (range readout parsed, drain cadence observed), defaults
+unchanged with no config present; SELFTEST inverts the configured value -> FAIL
+EXIT:1. Fits machines tier, same harness.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
 ## Upstream source analysis
 
 - Repository: <https://github.com/refinedmods/rangedpumps> (MIT), commit

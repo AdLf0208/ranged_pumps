@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# In-game check for Ranged Pumps 0.2.3: the pump drains still sources into its
+# In-game check for Ranged Pumps 0.2.4: the pump drains still sources into its
 # 32-bucket tank, feeds a neighbouring fluid handler, and a pump on the
 # dimension's lowest buildable layer finishes its whole scan instead of walking
 # the ring. Energy gating (upstream `useEnergy`, default true): the pump's
@@ -45,6 +45,10 @@
 #  I  a pump charged with 50 FE (< one drain's 100 FE cost) still drains:
 #     the source becomes stone, the tank takes the bucket, the buffer clamps
 #     to exactly 0 FE.
+#  J  an FE-charged pump beside a redstone signal does not drain (source
+#     stays water, tank empty, buffer untouched, state `redstone`); removing
+#     the signal resumes the scan and the drain lands at exactly -100 FE.
+#     SELFTEST_REDSTONE=1 flips J's signalled-state expectation alone.
 #
 # SELFTEST=1 flips phase A's assertions (the cell must be stone; the buffer
 # must drop 500 -> 400 FE) so the run MUST fail, proving the scenario can fail.
@@ -157,9 +161,9 @@ arena() {
         fi
     done
     [ "$loaded" = true ] || fail "the End arena chunk never loaded"
-    ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $FLOOR -4 $((X0 + 16)) $FLOOR 4 minecraft:stone" >/dev/null
+    ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $FLOOR -4 $((X0 + 20)) $FLOOR 4 minecraft:stone" >/dev/null
     ctl wait 4 >/dev/null
-    ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $((FLOOR + 1)) -4 $((X0 + 16)) 110 4 minecraft:air" >/dev/null
+    ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $((FLOOR + 1)) -4 $((X0 + 20)) 110 4 minecraft:air" >/dev/null
     ctl wait 4 >/dev/null
     ctl command "execute in minecraft:the_end run kill @e[type=!player]" >/dev/null
     ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5" >/dev/null
@@ -314,4 +318,37 @@ echo "  source $IX,$FLOOR,0 -> $i_cell; tank $i_fluid $i_amount mB; energy $i_en
 [ "$i_amount" = "1000" ] || fail "a 50 FE pump holds $i_amount mB, expected one bucket"
 [ "$i_energy" = "0" ] || fail "a 50 FE pump reads $i_energy FE after one drain, expected 0 (clamped)"
 
-echo "PASS: a still water source under a pump became stone and filled its tank with one bucket, a cauldron beside it took that bucket, a pump over air, a waterlogged stair and a source outside a range-0 ring all stayed empty, /rangedpumps range re-scanned with the new maximum, a pump on the lowest buildable layer (range 1024, 4,206,601 columns) reported its scan done with the server still ticking, an unpowered pump left its source standing water with an empty tank in the energy state, and a 50 FE pump drained once and clamped its buffer to 0 FE"
+echo "== J: a signalled FE-charged pump does not drain; removing the signal resumes =="
+JX=$((X0 + 18))
+end_set "$JX" "$PUMP_Y" 0 rangedpumps:pump
+merge_energy "$JX" "$PUMP_Y" 0 500
+end_set $((JX + 1)) "$PUMP_Y" 0 minecraft:redstone_block
+end_set "$JX" "$FLOOR" 0 minecraft:water
+ctl wait 60 >/dev/null
+j_cell=$(block_name "$JX" "$FLOOR" 0)
+j_amount=$(tank_amount "$JX" "$PUMP_Y" 0)
+j_energy=$(energy_amount "$JX" "$PUMP_Y" 0)
+j_state=$(state_word "$JX" "$PUMP_Y" 0)
+echo "  signalled: source $JX,$FLOOR,0 still $j_cell; tank $j_amount mB; energy $j_energy FE; state $j_state"
+if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_REDSTONE:-0}" = 1 ]; then
+    echo "(selftest: the signalled pump must report 'working')"
+    [ "$j_state" = "working" ] || fail "SELFTEST: expected state 'working', observed '$j_state' — the redstone assertion is alive"
+else
+    [ "$j_cell" = "minecraft:water" ] || fail "a signalled pump drained the source ($j_cell)"
+    [ "$j_amount" = "0" ] || fail "a signalled pump holds $j_amount mB"
+    [ "$j_energy" = "500" ] || fail "a signalled pump spent energy ($j_energy FE), expected untouched 500"
+    [ "$j_state" = "redstone" ] || fail "a signalled pump reports '$j_state', expected redstone"
+fi
+end_set $((JX + 1)) "$PUMP_Y" 0 minecraft:air
+ctl wait 60 >/dev/null
+j2_cell=$(block_name "$JX" "$FLOOR" 0)
+j2_fluid=$(tank_fluid "$JX" "$PUMP_Y" 0)
+j2_amount=$(tank_amount "$JX" "$PUMP_Y" 0)
+j2_energy=$(energy_amount "$JX" "$PUMP_Y" 0)
+echo "  signal removed: source -> $j2_cell; tank $j2_fluid $j2_amount mB; energy $j2_energy FE"
+[ "$j2_cell" = "minecraft:stone" ] || fail "after signal removal the source is '$j2_cell', not stone"
+[ "$j2_fluid" = "minecraft:water" ] || fail "after signal removal the tank holds '$j2_fluid', not water"
+[ "$j2_amount" = "1000" ] || fail "after signal removal the tank holds $j2_amount mB, expected one bucket"
+[ "$j2_energy" = "400" ] || fail "after signal removal the buffer holds $j2_energy FE, expected 400 (500 - 100)"
+
+echo "PASS: a still water source under a pump became stone and filled its tank with one bucket, a cauldron beside it took that bucket, a pump over air, a waterlogged stair and a source outside a range-0 ring all stayed empty, /rangedpumps range re-scanned with the new maximum, a pump on the lowest buildable layer (range 1024, 4,206,601 columns) reported its scan done with the server still ticking, an unpowered pump left its source standing water with an empty tank in the energy state, a 50 FE pump drained once and clamped its buffer to 0 FE, and a signalled FE-charged pump left its source standing water with its buffer untouched in the redstone state until the signal was removed"
