@@ -419,6 +419,84 @@ capability), proving it with the existing End-arena harness.
 
 Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
 
+## FE energy gating (0.2.3, 2026-12-14)
+
+Gate log first (before any code): `ports/_shared/evidence/rangedpumps/fegate/gate-fe.log`
+(upstream clone read @ 13da16f, then deleted; cites below are file:line in that clone).
+
+**Upstream semantics.** `ServerConfig.java:29-35`: `energyCapacity` 32000,
+`energyUsagePerMove` 0, `energyUsagePerDrain` 100, `useEnergy` define **true** — correcting
+the older gap note that said the default was false. `PumpBlockEntity.java:79-92` tick:
+fill-if-disabled, push fluids, drain only from WORKING state; `:158` drain costs 100 FE
+(`internalExtract`); `:182` move costs 0 by default; `:233-234` state ENERGY at 0 FE
+(order DONE, REDSTONE, ENERGY, FULL, WORKING); `:298-312` `PumpEnergy(capacity, capacity,
+capacity)` with external `extract` denied; `RangedPumps.java:55-60` the buffer is the
+`Capabilities.Energy.BLOCK` answer (neighbours insert; the pump never pulls).
+Lang: state lines carry `%d / %d FE`, ENERGY state is "Insufficient energy."
+
+**Pin surfaces.** `Registrar::block_energy` + `ModEnergyBuffer` (sdk
+`default_capabilities.rs:46`, `containers.rs:241-251`); default provider storage is the
+BE int `energy` (`native_energy.rs:12-16`). Sibling precedents read-only: charginggadgets
+station insert-only battery + harness setter command; powah furnator/cell buffers.
+
+**Named source pair.** Two-package game builds are not proven by this campaign's harness
+(one native mod per launcher export; left-out refusal), so the measured single-package
+pair is used: the pump's declared insert-only buffer (cap 32000, max_insert 32000,
+max_extract 0, insert all faces — upstream parity; any combined-game neighbour source
+such as a powah cell can push into it through the same declaration) charged in the
+harness by `data merge block {energy:N}` (measured on the 0.2.2 game before coding:
+BE compound gains `energy: 1000`), read back through `/rangedpumps info`. No invented
+block or command.
+
+**Change (minimal, TDD red forwarded first).** `runtime.rs`: `ENERGY_CAPACITY` 32000,
+`ENERGY_PER_DRAIN` 100, `energy_after_drain` (clamped), `PumpState::Energy` between Done
+and Full; 3 new tests (18 total; scan-termination pins stay green). Runtime sha256
+`81d6b6ed…` (0.2.2) -> `5c7737ef…` (recorded; carry-over otherwise). Glue: buffer
+declaration, `energy` int read/write, scan/drain gated on energy > 0, 100 FE charged
+on a successful drain, fluid push unchanged every tick (upstream parity), info/readout
+gains the energy segment and the "Insufficient energy." state line. `useEnergy=false`
+(fill-to-full) is not modelled: this port has no config file (gap 4), so gating is on
+by the upstream default. Deviations: move cost is the upstream default 0 (no-op);
+neighbour charging is declared but exercised via the measured setter route above.
+
+**In-game proof (same End-arena build, scoped-local with pin-built launcher override
+after a fresh forwarded EXIT:7).** Game `native-7ec3f5b-3d5c6a2dcb07`. Parsed: phase A
+source 202,100,0 -> stone, tank water 1000 mB, **energy 400 FE** (merged 500 − 100);
+phase B cauldron -> water_cauldron, energy still 400; phase H unpowered pump source
+stays water, tank 0, energy 0, state `energy`; phase I 50 FE pump drains to stone,
+tank 1000 mB, energy clamps to 0. Legs A–G from 0.2.2 green in the same run (C control
+now reads state `energy` with tank 0; F range reply `range 0 of 3`; G done at 1024).
+SELFTEST=1 fails naming the observed buffer (`400 FE left of 500`) EXIT:1; CONTROL
+(no package) fails `unknown item rangedpumps:pump` EXIT:1. Logs:
+`repin-7ec3f5b/e2e{,-selftest,-control}.log` (0.2.2 legs kept as `e2e-0.2.2*.log`;
+verdict recaps appended after the runs, disclosed in the slice report).
+
+**Coverage.** Gap 1 (no energy gating) **resolved**: buffer, ENERGY state, drain cost,
+charged readout, unpowered freeze. Still open: redstone pause (gap 2), per-block range
+vs config file (gaps 3–4), neighbour-push exercised only via setter (combined-game
+pair named above, not run), `useEnergy=false` fill mode (needs config, gap 4).
+
+**Changelog (0.2.3).** Energy gating landed: the pump now carries the upstream
+32,000 FE insert-only buffer, freezes its scan at 0 FE (Insufficient energy state),
+and pays 100 FE per drained source; moves stay free at the upstream default and
+fluid push still runs every tick. Info and readout lines gain the energy segment.
+No behaviour change beyond the gate; scan, tank, output and commands unchanged.
+
+**Publishable: yes** (orchestrator publishes as an Update; this slice does not
+publish). Gates fresh: `check-slice.py --strict` exit 0; `check-e2e-logs.py`
+both forms exit 0; verify-sdk-package 1/1.
+
+### Next slice
+
+Redstone pause (gap 2; upstream `PumpState.REDSTONE`, checked above ENERGY).
+Gate first: neighbour-signal read surface at 7ec3f5b for a block-entity tick.
+Assertion: a pump beside an active redstone signal does not drain (source stays
+water, tank 0, state redstone) while the same pump with the signal removed drains
+to stone + 1000 mB; SELFTEST inverts the signal expectation -> FAIL EXIT:1 naming
+the observed state. Fits machines tier, same End-arena harness, energy charged.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
 ## Upstream source analysis
 
 - Repository: <https://github.com/refinedmods/rangedpumps> (MIT), commit

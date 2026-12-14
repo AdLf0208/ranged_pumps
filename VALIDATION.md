@@ -1,5 +1,26 @@
 # Validation
 
+## FE gating — version 0.2.3 (2026-12-14)
+
+Horizon **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`**, mixins
+**`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`**, version **0.2.3**. Gate log:
+`ports/_shared/evidence/rangedpumps/fegate/gate-fe.log`. Ladder forwarded first;
+logs in `ports/_shared/evidence/rangedpumps/fegate/`.
+
+| Check | Result |
+|---|---|
+| `cargo test` TDD red (forwarded) | fails to compile: `PumpState::Energy`, `energy_after_drain`, `ENERGY_CAPACITY` missing (`sdk-test-red.log`) |
+| `cargo test` (forwarded) | **18 passed** — incl. `an_unpowered_pump_reports_the_energy_state`, `done_outranks_energy_and_energy_outranks_full`, `one_drain_costs_100_fe_clamped_at_zero`; scan-termination pins green |
+| `cargo fmt -- --check` / clippy (forwarded) | exit 0 / exit 0, 0 warnings |
+| `cargo horizon-mod build` x2 (forwarded) | byte-identical (`cmp` clean) |
+| `rangedpumps.hmod` | **28,528 B**, SHA-256 `2a2386468bab5d5598603dd5eeee912adf7e27bf0447912ac5210857629786ed`, 20 entries (0.2.2: 27,451 B `e1e874b3…`) |
+| check / fits (forwarded) | 298 API items "Made for 7ec3f5b"; `fits --build 7ec3f5b46c…` -> `7ec3f5b made for` |
+| verify-sdk-package | 1/1 verified; runtime `5c7737ef…` (= 0.2.2 `81d6b6ed…` + FE rules, recorded) |
+| e2e PASS (scoped-local, launcher override, game `native-7ec3f5b-3d5c6a2dcb07`) | **PASS + EXIT:0** — A: stone + water 1000 mB + energy **400 FE** (merged 500); B: water_cauldron, energy 400; C/D/E controls empty; F `range 0 of 3`; G done at 1024; H: unpowered source stays water, tank 0, energy 0, state `energy`; I: 50 FE -> stone + 1000 mB + energy **0** (clamped) |
+| e2e SELFTEST=1 | **FAIL + EXIT:1** — `FAIL: SELFTEST: the pump spent energy (400 FE left of 500), so the assertion is alive` |
+| e2e CONTROL (no package) | **FAIL + EXIT:1** — `{"error":"unknown item rangedpumps:pump"}` |
+| gates | `check-slice.py --strict` exit 0; `check-e2e-logs.py` both forms exit 0 (14 / 9 logs ok) |
+
 ## Recut to 7ec3f5b — version 0.2.2 (2026-12-14, e2e proven via pin-built launcher)
 
 Horizon **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`**, mixins

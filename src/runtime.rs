@@ -19,6 +19,16 @@ pub const SPEED_TICKS: u32 = 8;
 pub const TANK_CAPACITY: i32 = 32_000;
 /// One bucket in millibuckets (`FluidType.BUCKET_VOLUME`).
 pub const BUCKET: i32 = 1_000;
+/// Upstream `energyCapacity`: the pump's internal energy storage, in FE.
+pub const ENERGY_CAPACITY: i32 = 32_000;
+/// Upstream `energyUsagePerDrain`: FE taken from the buffer per drained source.
+pub const ENERGY_PER_DRAIN: i32 = 100;
+
+/// The buffer after one drain's charge (upstream `internalExtract(energyUsagePerDrain)`:
+/// what is stored, the charge, never below zero).
+pub fn energy_after_drain(amount: i32) -> i32 {
+    amount.saturating_sub(ENERGY_PER_DRAIN).max(0)
+}
 
 /// The saved state of one pump's scan (upstream `range`, `columnIndex`,
 /// `currentPos`). `range` starts at -1, which names the single column below
@@ -254,19 +264,22 @@ impl Tank {
     }
 }
 
-/// The message a right click reports (upstream `PumpState`), without the
-/// energy states of the energy-gated slice.
+/// The message a right click reports (upstream `PumpState`, whose order is
+/// DONE, REDSTONE, ENERGY, FULL, WORKING; this port has no redstone gate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PumpState {
     Working,
     Full,
+    Energy,
     Done,
 }
 
 impl PumpState {
-    pub fn of(scan: &Scan, max_range: i32, tank: &Tank) -> Self {
+    pub fn of(scan: &Scan, max_range: i32, tank: &Tank, energy: i32) -> Self {
         if scan.range > max_range {
             PumpState::Done
+        } else if energy <= 0 {
+            PumpState::Energy
         } else if tank.amount > TANK_CAPACITY - BUCKET {
             PumpState::Full
         } else {
@@ -387,7 +400,7 @@ mod tests {
             );
             assert_eq!(scan.current, None);
             assert_eq!(
-                PumpState::of(&scan, max_range, &Tank::EMPTY),
+                PumpState::of(&scan, max_range, &Tank::EMPTY, 1000),
                 PumpState::Done,
                 "range {max_range}: the pump reports the finished scan"
             );
@@ -510,17 +523,53 @@ mod tests {
     fn the_state_is_done_then_full_else_working() {
         let working = Scan::new();
         assert_eq!(
-            PumpState::of(&working, 64, &Tank::EMPTY),
+            PumpState::of(&working, 64, &Tank::EMPTY, 1000),
             PumpState::Working
         );
         let full = Tank::new("minecraft:water", TANK_CAPACITY - 999);
-        assert_eq!(PumpState::of(&working, 64, &full), PumpState::Full);
+        assert_eq!(PumpState::of(&working, 64, &full, 1000), PumpState::Full);
         let mut done = Scan::new();
         next(&mut done, [0, 64, 0], 63, 0);
         for _ in 0..9 {
             next(&mut done, [0, 64, 0], 63, 0);
         }
-        assert_eq!(PumpState::of(&done, 0, &Tank::EMPTY), PumpState::Done);
+        assert_eq!(PumpState::of(&done, 0, &Tank::EMPTY, 1000), PumpState::Done);
+    }
+
+    #[test]
+    fn an_unpowered_pump_reports_the_energy_state() {
+        let working = Scan::new();
+        assert_eq!(
+            PumpState::of(&working, 64, &Tank::EMPTY, 0),
+            PumpState::Energy
+        );
+        assert_eq!(
+            PumpState::of(&working, 64, &Tank::EMPTY, 1),
+            PumpState::Working
+        );
+    }
+
+    #[test]
+    fn done_outranks_energy_and_energy_outranks_full() {
+        let mut done = Scan::new();
+        next(&mut done, [0, 64, 0], 63, 0);
+        for _ in 0..9 {
+            next(&mut done, [0, 64, 0], 63, 0);
+        }
+        assert_eq!(PumpState::of(&done, 0, &Tank::EMPTY, 0), PumpState::Done);
+        let working = Scan::new();
+        let full = Tank::new("minecraft:water", TANK_CAPACITY - 999);
+        assert_eq!(PumpState::of(&working, 64, &full, 0), PumpState::Energy);
+        assert_eq!(PumpState::of(&working, 64, &full, 100), PumpState::Full);
+    }
+
+    #[test]
+    fn one_drain_costs_100_fe_clamped_at_zero() {
+        assert_eq!(energy_after_drain(500), 400);
+        assert_eq!(energy_after_drain(100), 0);
+        assert_eq!(energy_after_drain(50), 0);
+        assert_eq!(energy_after_drain(0), 0);
+        assert_eq!(energy_after_drain(ENERGY_CAPACITY), ENERGY_CAPACITY - 100);
     }
 
     #[test]

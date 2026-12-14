@@ -14,13 +14,14 @@ mod runtime;
 use mod_api::{
     self, BlockEntityPart, BlockEntityRef, BlockEntityTickEvent, BlockEntityTicksEvent, BlockPart,
     BlockUpdateFlags, Capability, Command, CommandArgumentValue, Compound, Direction, FLUIDS, Flow,
-    FluidResource, FluidStack, Hooks, HostTransaction, InteractionResult, LevelRef, ModFluidTanks,
-    RegisterCommandsEvent, Registrar, RegistrationContext, ResourceHandler, RunModCommandEvent,
-    ServerHost, Tag, Text, UseWithoutItemEvent,
+    FluidResource, FluidStack, Hooks, HostTransaction, InteractionResult, LevelRef,
+    ModEnergyBuffer, ModFluidTanks, RegisterCommandsEvent, Registrar, RegistrationContext,
+    ResourceHandler, RunModCommandEvent, ServerHost, Tag, Text, UseWithoutItemEvent,
 };
 
 use runtime::{
-    DEFAULT_RANGE, MAX_RANGE, Pos, PumpState, SPEED_TICKS, Scan, TANK_CAPACITY, Tank, source_fluid,
+    DEFAULT_RANGE, ENERGY_CAPACITY, MAX_RANGE, Pos, PumpState, SPEED_TICKS, Scan, TANK_CAPACITY,
+    Tank, energy_after_drain, source_fluid,
 };
 
 /// The block and its item.
@@ -151,6 +152,17 @@ fn write_tank(nbt: &mut Compound, tank: &Tank) {
     put(nbt, "fluids", Tag::List(vec![Tag::Compound(entry)]));
 }
 
+/// The pump's energy buffer, as the game's default energy provider keeps it: the int
+/// `energy` in the saved compound (upstream `PumpEnergy`, a `SimpleEnergyHandler`).
+fn read_energy(nbt: &Compound) -> i32 {
+    int(nbt, "energy").unwrap_or(0).clamp(0, ENERGY_CAPACITY)
+}
+
+/// Write the buffer back in the provider's shape.
+fn write_energy(nbt: &mut Compound, energy: i32) {
+    put(nbt, "energy", Tag::Int(energy.clamp(0, ENERGY_CAPACITY)));
+}
+
 /// The authoritative level the server ticks now: the one a block entity's tick belongs to (a
 /// parked level's block entities are not ticked, and a client of a server ticks no level).
 fn in_place_level(host: &mut dyn ServerHost) -> Option<LevelRef> {
@@ -173,7 +185,8 @@ fn readout(nbt: &Compound, pos: Pos) -> (String, String) {
     let scan = read_scan(nbt);
     let max_range = configured_range(nbt);
     let tank = read_tank(nbt);
-    let state_line = match PumpState::of(&scan, max_range, &tank) {
+    let energy = read_energy(nbt);
+    let state_line = match PumpState::of(&scan, max_range, &tank, energy) {
         PumpState::Working => {
             let at = scan.current.unwrap_or([pos[0], pos[1] - 1, pos[2]]);
             format!(
@@ -186,13 +199,16 @@ fn readout(nbt: &Compound, pos: Pos) -> (String, String) {
             )
         }
         PumpState::Full => "Internal tank is full.".to_string(),
+        PumpState::Energy => "Insufficient energy.".to_string(),
         PumpState::Done => "Done.".to_string(),
     };
     let tank_line = format!(
-        "{} {} / {} mB",
+        "{} {} / {} mB, energy {} / {} FE",
         tank.fluid.as_deref().unwrap_or("empty"),
         tank.amount,
-        TANK_CAPACITY
+        TANK_CAPACITY,
+        energy,
+        ENERGY_CAPACITY
     );
     (state_line, tank_line)
 }
@@ -202,14 +218,16 @@ fn info_line(nbt: &Compound, pos: Pos) -> String {
     let scan = read_scan(nbt);
     let max_range = configured_range(nbt);
     let tank = read_tank(nbt);
-    let label = match PumpState::of(&scan, max_range, &tank) {
+    let energy = read_energy(nbt);
+    let label = match PumpState::of(&scan, max_range, &tank, energy) {
         PumpState::Working => "working",
         PumpState::Full => "full",
+        PumpState::Energy => "energy",
         PumpState::Done => "done",
     };
     let at = scan.current.unwrap_or([pos[0], pos[1] - 1, pos[2]]);
     format!(
-        "Ranged Pump: {label}, range {} of {}, scan {}, {}, {}, {} {} / {} mB",
+        "Ranged Pump: {label}, range {} of {}, scan {}, {}, {}, {} {} / {} mB, energy {} / {} FE",
         scan.range.max(0),
         max_range,
         at[0],
@@ -217,7 +235,9 @@ fn info_line(nbt: &Compound, pos: Pos) -> String {
         at[2],
         tank.fluid.as_deref().unwrap_or("empty"),
         tank.amount,
-        TANK_CAPACITY
+        TANK_CAPACITY,
+        energy,
+        ENERGY_CAPACITY
     )
 }
 
@@ -285,7 +305,11 @@ fn pump_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
     let pos = event.pos;
     let max_range = configured_range(&event.entity.nbt);
     let ticks = int(&event.entity.nbt, "ticks").unwrap_or(0).max(0) as u32;
-    if ticks.is_multiple_of(SPEED_TICKS)
+    // Upstream drains only from the WORKING state: an empty buffer is the ENERGY
+    // state and freezes the scan (the fluid push below still runs every tick).
+    let energy = read_energy(&event.entity.nbt);
+    if energy > 0
+        && ticks.is_multiple_of(SPEED_TICKS)
         && let Some((min_y, _height)) = level.height(host)
     {
         let mut scan = read_scan(&event.entity.nbt);
@@ -307,6 +331,9 @@ fn pump_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
                         // fluid; the source stays in the world and the scan waits.
                         if tank.insert_bucket(fluid) {
                             write_tank(&mut event.entity.nbt, &tank);
+                            // Upstream `energyUsagePerDrain` (100 FE) leaves the buffer
+                            // on a successful drain; moves cost 0 by upstream default.
+                            write_energy(&mut event.entity.nbt, energy_after_drain(energy));
                             replace_source(host, level, target);
                             scan = next;
                         }
@@ -396,6 +423,19 @@ impl Hooks for Mod {
         tanks.inputs = Vec::new();
         tanks.outputs = vec![0];
         r.block_fluids(&block, tanks);
+        // The energy buffer (upstream `PumpEnergy`): neighbours may insert into
+        // every face; external extraction is denied (`extract` returns 0 upstream,
+        // `max_extract` 0 here) — consumption is internal only.
+        r.block_energy(
+            &block,
+            ModEnergyBuffer {
+                capacity: ENERGY_CAPACITY,
+                max_insert: ENERGY_CAPACITY,
+                max_extract: 0,
+                insert_faces: [true; 6],
+                extract_faces: [false; 6],
+            },
+        );
     }
 
     /// `/rangedpumps info|range`.

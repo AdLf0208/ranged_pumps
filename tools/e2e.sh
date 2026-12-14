@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# In-game check for Ranged Pumps 0.2.2: the pump drains still sources into its
+# In-game check for Ranged Pumps 0.2.3: the pump drains still sources into its
 # 32-bucket tank, feeds a neighbouring fluid handler, and a pump on the
 # dimension's lowest buildable layer finishes its whole scan instead of walking
-# the ring.
+# the ring. Energy gating (upstream `useEnergy`, default true): the pump's
+# 32,000 FE buffer (insert-only) gates the scan — 0 FE freezes it, one drain
+# costs 100 FE. The harness charges buffers with `data merge block {energy:N}`
+# (the default provider's saved key) and reads them back from `/rangedpumps info`.
 #
 # A native SDK package (one flat `.hmod`, api 0.2) is compiled into the game by
 # the launcher, so this script needs a game that CARRIES this port:
@@ -37,9 +40,14 @@
 #     the scan finished — at 1024 that ring is 4,206,601 columns, which the fixed
 #     scan decides from the origin (the unit test pins the cost; the old scan
 #     walked every column inside one tick).
+#  H  a pump with no FE (fresh buffer 0) over a still source does not drain:
+#     the source stays water, the tank stays empty, the state is `energy`.
+#  I  a pump charged with 50 FE (< one drain's 100 FE cost) still drains:
+#     the source becomes stone, the tank takes the bucket, the buffer clamps
+#     to exactly 0 FE.
 #
-# SELFTEST=1 flips phase A's assertion (the cell must be stone) so the run MUST
-# fail, proving the scenario can fail.
+# SELFTEST=1 flips phase A's assertions (the cell must be stone; the buffer
+# must drop 500 -> 400 FE) so the run MUST fail, proving the scenario can fail.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${RP_DEBUG:-}" ] || set -x
@@ -107,6 +115,13 @@ info() { # info X Y Z
 }
 tank_fluid() { info "$1" "$2" "$3" | sed -n 's/.*, \(.*\) \([0-9][0-9]*\) \/ \([0-9][0-9]*\) mB.*/\1/p'; }
 tank_amount() { info "$1" "$2" "$3" | sed -n 's/.*, \(.*\) \([0-9][0-9]*\) \/ \([0-9][0-9]*\) mB.*/\2/p'; }
+energy_amount() { info "$1" "$2" "$3" | sed -n 's/.*, energy \([0-9][0-9]*\) \/ \([0-9][0-9]*\) FE.*/\1/p'; }
+# Charge a pump's buffer through its saved compound (the default energy
+# provider's `energy` int), the harness setter for the FE phases.
+merge_energy() { # merge_energy X Y Z FE
+    ctl command "execute in minecraft:the_end run data merge block $1 $2 $3 {energy:$4}" >/dev/null
+    ctl wait 4 >/dev/null
+}
 state_word() { info "$1" "$2" "$3" | sed -n 's/^Ranged Pump: \([a-z]*\).*/\1/p'; }
 block_name() { ctl block "$1" "$2" "$3" | jq -r '.name // .block // empty'; }
 # A block write in the End, whatever dimension the player is in (the console path).
@@ -170,19 +185,23 @@ ctl command "clear @s" >/dev/null
 
 echo "== A: a still water source under the pump is drained into the tank =="
 AX=$((X0 + 2))
-end_set "$AX" "$FLOOR" 0 minecraft:water
 end_set "$AX" "$PUMP_Y" 0 rangedpumps:pump
+merge_energy "$AX" "$PUMP_Y" 0 500
+end_set "$AX" "$FLOOR" 0 minecraft:water
 ctl wait 40 >/dev/null
 # The drained source is replaced with stone (upstream `tryReplaceLiquidWithBlock`).
 a_cell=$(block_name "$AX" "$FLOOR" 0)
 a_fluid=$(tank_fluid "$AX" "$PUMP_Y" 0)
 a_amount=$(tank_amount "$AX" "$PUMP_Y" 0)
-echo "  source $AX,$FLOOR,0 -> $a_cell; tank $a_fluid $a_amount mB"
+a_energy=$(energy_amount "$AX" "$PUMP_Y" 0)
+echo "  source $AX,$FLOOR,0 -> $a_cell; tank $a_fluid $a_amount mB; energy $a_energy FE"
 if [ "$SELFTEST" = 1 ]; then
-    echo "(selftest: the drained cell must still read 'minecraft:water')"
+    echo "(selftest: the drained cell must still read 'minecraft:water' and the buffer still 500 FE)"
+    [ "$a_energy" = "500" ] || fail "SELFTEST: the pump spent energy ($a_energy FE left of 500), so the assertion is alive"
     [ "$a_cell" = "minecraft:water" ] || fail "SELFTEST: the pump drained the source ($a_cell), so the assertion is alive"
 else
     [ "$a_cell" = "minecraft:stone" ] || fail "the drained source is '$a_cell', not stone"
+    [ "$a_energy" = "400" ] || fail "the buffer holds $a_energy FE after one drain, expected 400 (500 - 100)"
 fi
 [ "$a_fluid" = "minecraft:water" ] || fail "the tank holds '$a_fluid', not water"
 [ "$a_amount" = "1000" ] || fail "the tank holds $a_amount mB, expected one bucket"
@@ -193,9 +212,11 @@ end_set "$BX" "$PUMP_Y" 0 minecraft:cauldron
 ctl wait 60 >/dev/null
 b_cauldron=$(block_name "$BX" "$PUMP_Y" 0)
 b_amount=$(tank_amount "$AX" "$PUMP_Y" 0)
-echo "  cauldron $BX,$PUMP_Y,0 -> $b_cauldron; pump tank now $b_amount mB"
+b_energy=$(energy_amount "$AX" "$PUMP_Y" 0)
+echo "  cauldron $BX,$PUMP_Y,0 -> $b_cauldron; pump tank now $b_amount mB; energy $b_energy FE"
 [ "$b_cauldron" = "minecraft:water_cauldron" ] || fail "the cauldron became '$b_cauldron', expected water_cauldron"
 [ "$b_amount" = "0" ] || fail "the pump still holds $b_amount mB after pushing it out"
+[ "$b_energy" = "400" ] || fail "pushing fluid out changed the buffer to $b_energy FE, expected 400"
 
 echo "== C: a pump over air stays empty (control) =="
 CX=$((X0 + 4))
@@ -251,6 +272,7 @@ ctl command "execute in minecraft:the_end run setblock $GX $MIN_Y 0 minecraft:ai
 ctl command "execute in minecraft:the_end run setblock $GX $MIN_Y 0 rangedpumps:pump" >/dev/null
 ctl wait 4 >/dev/null
 [ "$(block_name "$GX" "$MIN_Y" 0)" = "rangedpumps:pump" ] || fail "the pump was not placed on the lowest layer ($(block_name "$GX" "$MIN_Y" 0))"
+merge_energy "$GX" "$MIN_Y" 0 1000
 set_range "$GX" "$MIN_Y" 0 1024
 ctl wait 40 >/dev/null
 g_word=$(state_word "$GX" "$MIN_Y" 0)
@@ -262,4 +284,34 @@ ctl command "execute in minecraft:the_end run setblock $((GX + 1)) $MIN_Y 0 mine
 ctl wait 4 >/dev/null
 [ "$(block_name $((GX + 1)) $MIN_Y 0)" = "minecraft:stone" ] || fail "the server stopped answering after the bottom-layer scan"
 
-echo "PASS: a still water source under a pump became stone and filled its tank with one bucket, a cauldron beside it took that bucket, a pump over air, a waterlogged stair and a source outside a range-0 ring all stayed empty, /rangedpumps range re-scanned with the new maximum, and a pump on the lowest buildable layer (range 1024, 4,206,601 columns) reported its scan done with the server still ticking"
+echo "== H: a pump with no FE does not drain (energy gate) =="
+HX=$((X0 + 14))
+end_set "$HX" "$PUMP_Y" 0 rangedpumps:pump
+end_set "$HX" "$FLOOR" 0 minecraft:water
+ctl wait 60 >/dev/null
+h_cell=$(block_name "$HX" "$FLOOR" 0)
+h_amount=$(tank_amount "$HX" "$PUMP_Y" 0)
+h_energy=$(energy_amount "$HX" "$PUMP_Y" 0)
+h_state=$(state_word "$HX" "$PUMP_Y" 0)
+echo "  source $HX,$FLOOR,0 still $h_cell; tank $h_amount mB; energy $h_energy FE; state $h_state"
+[ "$h_cell" = "minecraft:water" ] || fail "an unpowered pump drained the source ($h_cell)"
+[ "$h_amount" = "0" ] || fail "an unpowered pump holds $h_amount mB"
+[ "$h_energy" = "0" ] || fail "an unpowered pump reads $h_energy FE, expected 0"
+[ "$h_state" = "energy" ] || fail "an unpowered pump reports '$h_state', expected energy"
+
+echo "== I: a pump charged with 50 FE drains once and the buffer clamps to 0 =="
+IX=$((X0 + 16))
+end_set "$IX" "$PUMP_Y" 0 rangedpumps:pump
+merge_energy "$IX" "$PUMP_Y" 0 50
+end_set "$IX" "$FLOOR" 0 minecraft:water
+ctl wait 60 >/dev/null
+i_cell=$(block_name "$IX" "$FLOOR" 0)
+i_fluid=$(tank_fluid "$IX" "$PUMP_Y" 0)
+i_amount=$(tank_amount "$IX" "$PUMP_Y" 0)
+i_energy=$(energy_amount "$IX" "$PUMP_Y" 0)
+echo "  source $IX,$FLOOR,0 -> $i_cell; tank $i_fluid $i_amount mB; energy $i_energy FE"
+[ "$i_cell" = "minecraft:stone" ] || fail "a 50 FE pump did not drain the source ($i_cell)"
+[ "$i_amount" = "1000" ] || fail "a 50 FE pump holds $i_amount mB, expected one bucket"
+[ "$i_energy" = "0" ] || fail "a 50 FE pump reads $i_energy FE after one drain, expected 0 (clamped)"
+
+echo "PASS: a still water source under a pump became stone and filled its tank with one bucket, a cauldron beside it took that bucket, a pump over air, a waterlogged stair and a source outside a range-0 ring all stayed empty, /rangedpumps range re-scanned with the new maximum, a pump on the lowest buildable layer (range 1024, 4,206,601 columns) reported its scan done with the server still ticking, an unpowered pump left its source standing water with an empty tank in the energy state, and a 50 FE pump drained once and clamped its buffer to 0 FE"
