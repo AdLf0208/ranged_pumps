@@ -293,7 +293,9 @@ fn pump_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         // was, so the next look retries that block. Advancing first (and saving the advance)
         // skipped every source behind a full tank for good.
         let mut next = scan;
-        match next.advance(pos, min_y, max_range) {
+        // One column at most per call, and a pump on the dimension's bottom layer finishes its
+        // scan in constant time instead of walking 4,206,601 empty columns in one tick.
+        match next.advance(pos, min_y, max_range).pos {
             Some(target) => {
                 let block = level.block(host, target).map(|block| block.id(host));
                 let level_property = level.block_property(host, target, "level");

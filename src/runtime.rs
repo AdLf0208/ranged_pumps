@@ -87,41 +87,52 @@ impl Scan {
     }
 
     /// Upstream `updateCurrentPosition`: the next position this pump should
-    /// inspect, or `None` once it has passed `max_range`. A column descends
-    /// one block per call until it reaches `min_y`; the next call starts the
-    /// next column.
+    /// inspect, or `Step::NONE` once it has passed `max_range`. A column
+    /// descends one block per call until it reaches `min_y`; the next call
+    /// starts the next column.
     ///
-    /// A pump may legally stand on the dimension's bottom block, so the first
-    /// column can start *below* `min_y` (`origin.y - 1 < min_y`). That column
-    /// has no valid block: it is skipped, and a column ends at or below the
-    /// bound rather than only *on* it — otherwise the descent never stops and
-    /// the pump never advances again.
-    pub fn advance(&mut self, origin: Pos, min_y: i32, max_range: i32) -> Option<Pos> {
-        loop {
-            let at_bottom = self.current.is_some_and(|pos| pos[1] <= min_y);
-            if self.current.is_none() || at_bottom {
-                if self.column_index >= Self::column_count(self.range) {
-                    self.range += 1;
-                    self.column_index = 0;
-                }
-                if self.range > max_range {
-                    self.current = None;
-                    return None;
-                }
-                let pos = Self::column(origin, self.range, self.column_index);
-                self.column_index += 1;
-                self.current = Some(pos);
-                if pos[1] < min_y {
-                    // No block of this column is inside the world: skip it.
-                    self.current = None;
-                    continue;
-                }
-                return Some(pos);
+    /// A pump may legally stand on the dimension's bottom block, so every
+    /// column of its scan can start *below* `min_y` (`origin.y - 1 < min_y`).
+    /// Every column of a ring shares the pump's own top, so that is a property
+    /// of the origin, not of one column: the scan ends at once when the top is
+    /// below the floor. Walking the ring to skip column after column instead
+    /// cost one server tick **4,206,601 columns** at the maximum range (17,161
+    /// at the default) — the synchronous stall the source review found.
+    ///
+    /// The call opens at most one column, so its cost is constant however far
+    /// out the ring reaches. A column also ends at or below `min_y` rather than
+    /// only *on* it, otherwise the descent would never stop.
+    pub fn advance(&mut self, origin: Pos, min_y: i32, max_range: i32) -> Step {
+        if origin[1].saturating_sub(1) < min_y {
+            // No column of this scan is inside the world: nothing to visit, ever.
+            self.range = max_range.saturating_add(1);
+            self.current = None;
+            return Step::NONE;
+        }
+        let at_bottom = self.current.is_some_and(|pos| pos[1] <= min_y);
+        if self.current.is_none() || at_bottom {
+            if self.column_index >= Self::column_count(self.range) {
+                self.range += 1;
+                self.column_index = 0;
             }
-            let mut pos = self.current.expect("a current column exists");
-            pos[1] -= 1;
+            if self.range > max_range {
+                self.current = None;
+                return Step::NONE;
+            }
+            let pos = Self::column(origin, self.range, self.column_index);
+            self.column_index += 1;
             self.current = Some(pos);
-            return Some(pos);
+            return Step {
+                pos: Some(pos),
+                columns: 1,
+            };
+        }
+        let mut pos = self.current.expect("a current column exists");
+        pos[1] -= 1;
+        self.current = Some(pos);
+        Step {
+            pos: Some(pos),
+            columns: 0,
         }
     }
 
@@ -138,6 +149,28 @@ impl Scan {
             current,
         }
     }
+}
+
+/// What one [`Scan::advance`] call did: the next position to inspect, if any,
+/// and the ring columns it opened to find it.
+///
+/// `columns` is the scan's own cost, and it is what the source review measured:
+/// a call that opens no column and still finds nothing has decided the whole
+/// scan is empty without walking it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step {
+    /// The next position to inspect, or `None` when the scan has nothing left.
+    pub pos: Option<Pos>,
+    /// Ring columns opened by this call: at most one.
+    pub columns: u32,
+}
+
+impl Step {
+    /// A call that visited nothing and finished (or found nothing).
+    pub const NONE: Step = Step {
+        pos: None,
+        columns: 0,
+    };
 }
 
 /// A still source block's fluid, as upstream `drainFluidAt` accepts it:
@@ -246,6 +279,11 @@ impl PumpState {
 mod tests {
     use super::*;
 
+    /// The position a call found, for the tests that only care about it.
+    fn next(scan: &mut Scan, origin: Pos, min_y: i32, max_range: i32) -> Option<Pos> {
+        scan.advance(origin, min_y, max_range).pos
+    }
+
     #[test]
     fn column_counts_match_the_upstream_ring() {
         assert_eq!(Scan::column_count(-1), 1);
@@ -257,25 +295,25 @@ mod tests {
     #[test]
     fn the_first_column_is_the_block_below_the_pump() {
         let mut scan = Scan::new();
-        assert_eq!(scan.advance([0, 64, 0], -64, 64), Some([0, 63, 0]));
+        assert_eq!(next(&mut scan, [0, 64, 0], -64, 64), Some([0, 63, 0]));
     }
 
     #[test]
     fn a_column_descends_one_block_per_advance() {
         let mut scan = Scan::new();
-        assert_eq!(scan.advance([0, 64, 0], -64, 64), Some([0, 63, 0]));
-        assert_eq!(scan.advance([0, 64, 0], -64, 64), Some([0, 62, 0]));
-        assert_eq!(scan.advance([0, 64, 0], -64, 64), Some([0, 61, 0]));
+        assert_eq!(next(&mut scan, [0, 64, 0], -64, 64), Some([0, 63, 0]));
+        assert_eq!(next(&mut scan, [0, 64, 0], -64, 64), Some([0, 62, 0]));
+        assert_eq!(next(&mut scan, [0, 64, 0], -64, 64), Some([0, 61, 0]));
     }
 
     #[test]
     fn range_zero_visits_the_eight_neighbours_after_the_below_column() {
         let mut scan = Scan::new();
         // The column below the pump is the whole of range -1.
-        assert_eq!(scan.advance([0, 64, 0], 63, 64), Some([0, 63, 0]));
+        assert_eq!(next(&mut scan, [0, 64, 0], 63, 64), Some([0, 63, 0]));
         let mut ring = Vec::new();
         for _ in 0..8 {
-            ring.push(scan.advance([0, 64, 0], 63, 64).expect("a ring column"));
+            ring.push(next(&mut scan, [0, 64, 0], 63, 64).expect("a ring column"));
         }
         ring.sort_unstable();
         assert_eq!(
@@ -296,14 +334,14 @@ mod tests {
     #[test]
     fn range_one_visits_a_sixteen_column_ring_at_radius_two() {
         let mut scan = Scan::new();
-        assert_eq!(scan.advance([0, 64, 0], 63, 1), Some([0, 63, 0]));
+        assert_eq!(next(&mut scan, [0, 64, 0], 63, 1), Some([0, 63, 0]));
         // Consume the range-0 ring.
         for _ in 0..8 {
-            scan.advance([0, 64, 0], 63, 1);
+            next(&mut scan, [0, 64, 0], 63, 1);
         }
         let mut ring = Vec::new();
         for _ in 0..16 {
-            ring.push(scan.advance([0, 64, 0], 63, 1).expect("a ring column"));
+            ring.push(next(&mut scan, [0, 64, 0], 63, 1).expect("a ring column"));
         }
         assert_eq!(
             ring.iter()
@@ -317,26 +355,81 @@ mod tests {
     #[test]
     fn the_scan_is_done_after_the_configured_range() {
         let mut scan = Scan::new();
-        assert_eq!(scan.advance([0, 64, 0], 63, 0), Some([0, 63, 0]));
+        assert_eq!(next(&mut scan, [0, 64, 0], 63, 0), Some([0, 63, 0]));
         // The next advance switches to the range-0 ring.
-        assert_eq!(scan.advance([0, 64, 0], 63, 0), Some([-1, 63, -1]));
+        assert_eq!(next(&mut scan, [0, 64, 0], 63, 0), Some([-1, 63, -1]));
         for _ in 0..7 {
-            assert!(scan.advance([0, 64, 0], 63, 0).is_some());
+            assert!(next(&mut scan, [0, 64, 0], 63, 0).is_some());
         }
-        assert_eq!(scan.advance([0, 64, 0], 63, 0), None);
-        assert_eq!(scan.advance([0, 64, 0], 63, 0), None);
+        assert_eq!(next(&mut scan, [0, 64, 0], 63, 0), None);
+        assert_eq!(next(&mut scan, [0, 64, 0], 63, 0), None);
         assert_eq!(scan.range, 1);
     }
 
     #[test]
+    fn a_pump_below_the_floor_ends_its_scan_without_opening_a_column() {
+        // A pump standing on a dimension's lowest buildable layer: its columns all start below
+        // `min_y`, so the whole scan is empty from the origin alone. Opening even one column here
+        // is the unbounded tick the source review found: the ring holds `1 + 8 * (r + 1) +
+        // 8 * r * (r + 1) / 2` columns, 17,161 at the default range and 4,206,601 at the maximum.
+        for max_range in [DEFAULT_RANGE, MAX_RANGE] {
+            let mut scan = Scan::new();
+            let step = scan.advance([0, -64, 0], -64, max_range);
+            assert_eq!(step.pos, None);
+            assert_eq!(
+                step.columns, 0,
+                "range {max_range}: the scan opened a column although none can hold a block"
+            );
+            assert_eq!(
+                scan.range,
+                max_range + 1,
+                "range {max_range}: the scan must be finished, not merely idle"
+            );
+            assert_eq!(scan.current, None);
+            assert_eq!(
+                PumpState::of(&scan, max_range, &Tank::EMPTY),
+                PumpState::Done,
+                "range {max_range}: the pump reports the finished scan"
+            );
+            // And it stays finished instead of starting the ring over.
+            assert_eq!(scan.advance([0, -64, 0], -64, max_range), Step::NONE);
+            assert_eq!(scan.range, max_range + 1);
+        }
+    }
+
+    #[test]
+    fn one_call_opens_at_most_one_column() {
+        // The scan's cost per call, whatever the ring: a call either descends its current column
+        // or opens the next one, never walks a run of columns.
+        let mut scan = Scan::new();
+        let mut calls = 0_u32;
+        loop {
+            let step = scan.advance([0, 8, 0], 6, 8);
+            assert!(
+                step.columns <= 1,
+                "call {calls} opened {} columns",
+                step.columns
+            );
+            calls += 1;
+            if step.pos.is_none() {
+                break;
+            }
+            assert!(calls < 10_000, "a range-8 scan is far smaller than this");
+        }
+        assert_eq!(scan.range, 9, "the scan finished at its configured range");
+    }
+
+    #[test]
     fn a_pump_on_the_bottom_block_stops_instead_of_descending_forever() {
-        // A pump standing on the legal bottom block: every column of its scan
-        // starts below `min_y`, so there is nothing to drain — the scan must
-        // finish, never decrement past the floor.
+        // A pump standing on the legal bottom block: every column of its scan starts below
+        // `min_y`, so there is nothing to drain — the scan must finish, never decrement past
+        // the floor, and never open a column to discover it.
         let mut scan = Scan::new();
         let mut seen = Vec::new();
         for _ in 0..64 {
-            match scan.advance([0, -64, 0], -64, 0) {
+            let step = scan.advance([0, -64, 0], -64, 0);
+            assert_eq!(step.columns, 0);
+            match step.pos {
                 Some(pos) => seen.push(pos),
                 None => break,
             }
@@ -347,7 +440,7 @@ mod tests {
         );
         assert_eq!(
             scan.advance([0, -64, 0], -64, 0),
-            None,
+            Step::NONE,
             "and the scan is finished rather than stuck"
         );
     }
@@ -356,11 +449,11 @@ mod tests {
     fn a_column_ends_at_the_floor_and_the_next_one_starts() {
         // Reaching `min_y` is the end of the column; the next call moves on.
         let mut scan = Scan::new();
-        assert_eq!(scan.advance([0, -61, 0], -64, 0), Some([0, -62, 0]));
-        assert_eq!(scan.advance([0, -61, 0], -64, 0), Some([0, -63, 0]));
-        assert_eq!(scan.advance([0, -61, 0], -64, 0), Some([0, -64, 0]));
+        assert_eq!(next(&mut scan, [0, -61, 0], -64, 0), Some([0, -62, 0]));
+        assert_eq!(next(&mut scan, [0, -61, 0], -64, 0), Some([0, -63, 0]));
+        assert_eq!(next(&mut scan, [0, -61, 0], -64, 0), Some([0, -64, 0]));
         assert_eq!(
-            scan.advance([0, -61, 0], -64, 0),
+            next(&mut scan, [0, -61, 0], -64, 0),
             Some([-1, -62, -1]),
             "the column below the pump ends at the floor, not past it"
         );
@@ -423,9 +516,9 @@ mod tests {
         let full = Tank::new("minecraft:water", TANK_CAPACITY - 999);
         assert_eq!(PumpState::of(&working, 64, &full), PumpState::Full);
         let mut done = Scan::new();
-        done.advance([0, 64, 0], 63, 0);
+        next(&mut done, [0, 64, 0], 63, 0);
         for _ in 0..9 {
-            done.advance([0, 64, 0], 63, 0);
+            next(&mut done, [0, 64, 0], 63, 0);
         }
         assert_eq!(PumpState::of(&done, 0, &Tank::EMPTY), PumpState::Done);
     }
@@ -433,7 +526,7 @@ mod tests {
     #[test]
     fn scan_round_trips_through_its_saved_fields() {
         let mut scan = Scan::new();
-        scan.advance([0, 64, 0], -64, 64);
+        next(&mut scan, [0, 64, 0], -64, 64);
         let (range, column_index, current) = scan.saved();
         let restored = Scan::from_saved(range, column_index, current);
         assert_eq!(restored, scan);

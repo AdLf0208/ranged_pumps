@@ -218,9 +218,10 @@ cargo horizon-mod fits rangedpumps.hmod
    upstream defaults (8 ticks, 32,000 mB, stone) are constants in `runtime.rs`.
 5. **No custom renderer**; the 1.3.0 cube model and textures are carried.
 6. **No pickaxe tag** — the 1.3.0 jar omits it; `requires_tool` is false.
-7. **No in-game re-proof at this build** (trap 10): the tank, the drain, the
-   output and the readout are the same code as the verified `.hnmod` slice with
-   the calls named above, but nothing at `0b14f8a` has driven a pump yet.
+7. **In-game re-proof landed with 0.2.1** (was gap 7): `ports/tools/launcher-game.sh run
+   rangedpumps` builds a game at `0b14f8a` carrying this package and `tools/e2e.sh` passes
+   (`PASS` + `EXIT:0`), with a control leg (`EXIT:1`) and a selftest (`EXIT:1`); see
+   `## Review fixes (2026-11-18)`. Gaps 1–6 above still stand.
 8. **The readout is `use_without_item`** (empty hand). That is upstream's own
    method and more faithful than the old global `right_click_block`, but a
    right-click with an item in hand no longer prints the state.
@@ -261,6 +262,162 @@ Every step ran through `ports/tools/build-slot.sh` (`BUILD_LOCAL=1`,
 | e2e | — | **not run** (gap 7 / trap 10) |
 
 Skills: superpowers/using-superpowers, brainstorming, writing-plans, test-driven-development, systematic-debugging, verification-before-completion; BeautifulRust/rust-best-practices, rust-port
+
+## Review fixes (2026-11-18)
+
+Review: `var/review/1179-rangedpumps.md` (source review of the 0.2.0 package; work done 2026-11-19).
+
+| Finding (`file:line`) | What a player could do | Fix | Test that pins it |
+|---|---|---|---|
+| `src/runtime.rs:100` — a pump on the dimension's lowest buildable layer skips every below-floor column **in one call** (17,161 columns at the default range, 4,206,601 at the maximum), delaying the server tick | stand a pump on the bottom layer (or set its range to 1024 there) and every 8-tick scan step stalls the server thread while the ring is walked | `Scan::advance` decides the whole scan from the **origin** and returns in constant time: every column of every ring shares the pump's own top (`origin.y - 1`), so a top below `min_y` means no column holds a block — the scan is marked finished (`range > max_range`) instead of walking it. The call now opens **at most one** column, and the skip-and-continue loop is gone (there is no loop left to stall). | `a_pump_below_the_floor_ends_its_scan_without_opening_a_column` (asserts `Step::columns == 0`, `range == max_range + 1` and `PumpState::Done` at **both** the default and the maximum range) and `one_call_opens_at_most_one_column`; the counterfactual (loop restored) opened **17,161** columns at the default range and **4,206,601** at 1024 and the test failed, then passed again with the fix restored |
+
+`Step` (`pos` + `columns`) is the new return of `Scan::advance`: `columns` is the scan's own cost, so
+a test can measure the work a tick does. The glue (`src/lib.rs`) reads `.pos` and its behaviour is
+unchanged: a drained column commits, a refused tank keeps the scan where it was, and a finished scan
+stays finished.
+
+Ladder (all in one slot lease each, `BUILD_LOCAL=1`, `CARGO_INCREMENTAL=0`):
+
+| Step | Result |
+|---|---|
+| `cargo test` | **15 passed**, 0 failed |
+| `cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` | exit 0 / exit 0, 0 warnings |
+| `cargo horizon-mod build` ×2 (`rm -f Cargo.lock` first) | **byte-identical**: `cmp` clean, `d777c4d6…45a7` both times |
+| `cargo horizon-mod check rangedpumps.hmod` | exit 0 — `native-mod`, `native-1/0b14f8a…/e59da90…`, for 26.3 |
+| `cargo horizon-mod fits rangedpumps.hmod --build nightly` | exit 0 — `0b14f8a  made for` |
+| in-game (`ports/tools/launcher-game.sh run rangedpumps`) | **PASS + `EXIT:0`** (`ports/_shared/evidence/rangedpumps-e2e/`) |
+| control (`GAME=$CONTROL_GAME`, same script) | **FAIL + `EXIT:1`** — `unknown item rangedpumps:pump` |
+| selftest (`SELFTEST=1`) | **FAIL + `EXIT:1`** — phase A's drain assertion |
+
+The in-game leg is new for this package (0.2.0 had none, its gap 7): `tools/e2e.sh` drives a pump in
+the End — a still source is drained to stone and fills the tank with one bucket, an adjacent cauldron
+takes that bucket, a pump over air, a waterlogged stair and a source outside a range-0 ring stay
+empty, `/rangedpumps range` re-scans, and a pump on the lowest buildable layer (y=0, range 1024)
+reports `done` with the server still ticking. The tick-cost bound itself is pinned by the unit test
+above: the outcome of that phase (`Done.`) is the same before and after the fix, only the work the
+tick does changed.
+
+| Item | Before | After |
+|---|---|---|
+| package | `rangedpumps.hmod` 28,570 B `8199584f…a4bad9` (0.2.0) | **`rangedpumps.hmod` 27,455 B `d777c4d644e871003362a3deb4f673319abd0583c2a6ae1647416924233145a7` (0.2.1, 20 entries)** |
+
+The entry needs the new `version`, `file` and `sha256` (the orchestrator's job). `Cargo.lock` is no
+longer packed (removed before every build, as the campaign's trap list requires, and added to
+`.gitignore`), so the artifact no longer carries a lock the build regenerates.
+
+## Recut to 7ec3f5b (0.2.2, 2026-12-14)
+
+Package frozen @ `0b14f8a` since 2026-11-19, re-cut at campaign pin Horizon
+`7ec3f5b46c2cd06bff377e8080bffef3e7edff19` + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, launcher 0.2.109. This crosses two
+retired pins (0b14f8a -> 11cd443-not-built -> 7ec3f5b). Slice report:
+`var/migration/slice-rangedpumps-recut7ec3f5b.md`. Audit script + log:
+`ports/_shared/evidence/rangedpumps/repin-7ec3f5b/repin_audit.py` / `repin-audit.log`.
+
+**Delivered-artifact determination.** The tree holds exactly one deliverable:
+`rangedpumps.hmod` 0.2.1, 27,455 B, sha256 `d777c4d6…45a7` @ 0b14f8a. Registry
+main (`mods/rangedpumps.toml`, read from GitLab 89912220 @ main) lists only
+0.2.1 with that same sha256 (`kind = "native-mod"`, owner AdLf0208), so 0.2.2
+was unused and no open MR existed. The `.hnmod` figures elsewhere in these
+notes (19,338 B `0c622b40…`) are the retired pre-SDK artifact deleted in the
+2026-11-18 migration — history, not a current deliverable.
+
+**Repin audit verdicts (per surface).** All 291 frozen `uses.json` entries are
+present-identical at 11cd443 AND at 7ec3f5b (0 changed, 0 absent; sanity:
+291/291 at their own 0b14f8a surface). Zero removals in every section on both
+hops (hooks 749 -> 819 -> 854; handles 1,765 -> 1,930 -> 2,031; types
+1,647 -> 1,834 -> 1,934; traits 215 -> 231 -> 244; functions 63 -> 68 -> 70).
+Enumerated 7ec3f5b breaking subset (`entity_inside`, `living_breathe`,
+`server_list_ping`, `Block.scaffolding_collision`, `GeneralEntityCategory`,
+`SceneBlock.light`, `SpecialModelPart.item_transform`): **none touched** (zero
+uses hits). Indirect only: `type:Block` gains `scaffolding_collision`
+(`handle:Block::new` hash identical at all three pins); compile + check at the
+new pin proved it. **Verdict: `runtime.rs` carry-over, no glue adaptation.**
+`runtime.rs` sha256 `81d6b6ed…` before and after.
+
+**Manifest flip (before -> after sha256).** `horizon-mod.toml` ffef9924…d8ac4d8
+(0.2.1 @ 0b14f8a) -> 4a68b92b…bd5d5 (0.2.2 @ 7ec3f5b…); `Cargo.toml`
+87786689…af8fda -> 962fa9f1…f1678a (0.2.2). `.horizon/sdk` restaged from
+`ports/_shared/sdk/7ec3f5b/`. (`repin-port.sh` not used: it hardcodes 11cd443.)
+Minimal harness adaptation: `tools/e2e.sh` CTL default re-pointed
+horizon-11cd443 -> horizon-7ec3f5b, header version 0.2.1 -> 0.2.2 (no behaviour change).
+
+**Ladder (build-slot; BUILD_LOCAL unset forwarded first per step).**
+
+| Step | Route | Result |
+|---|---|---|
+| unit | forwarded | **15 passed**, 0 failed — incl. `a_pump_on_the_bottom_block_stops_instead_of_descending_forever` + `a_column_ends_at_the_floor_and_the_next_one_starts` + `a_pump_below_the_floor_ends_its_scan_without_opening_a_column` + `one_call_opens_at_most_one_column` (the 0.2.1 scan-termination fix, preserved) |
+| clippy | forwarded | exit 0, 0 warnings |
+| fmt | forwarded | `cargo fmt -- --check` exit 0 (the `--all` variant fails only on SDK-internal `build.rs` files under `.horizon/sdk/`, not port sources) |
+| build x2 | forwarded | byte-identical, **27,451 B**, sha256 `e1e874b32b9d1a1c0bed18f46308b87b535a4a4e1b420f854b724b238a956478` (frozen: 27,455 B `d777c4d6…`) |
+| check | forwarded | 291 API items, "Made for 7ec3f5b"; package `native-1/7ec3f5b…/e59da90…`, for 26.3 |
+| fits | forwarded | `--build 7ec3f5b46c…` -> `7ec3f5b  made for` |
+| verify-sdk-package | local checker | 1/1 verified, runtime byte-identical |
+
+**E2E leg — proven on the new bytes (2026-12-14, pin-built launcher override).**
+The first pass was blocked: forwarded launcher build/e2e fail far-side (no
+7ec3f5b nightly or MC install on the remote box; EXIT:7/1, logged), and the
+released launcher 0.2.109 binary (2026-12-10) exits 10 on the SDK `calls`
+asset kind (`unknown asset kind "calls"`; the pin's own `horizon-mod-package`
+knows `Kind::Calls`). The proof legs then ran scoped-local with
+`HORIZON_LAUNCHER_OVERRIDE=ports/_shared/bin/launcher-pinbuilt-7ec3f5b/horizon-launcher`
+(release constants untouched; override log line in `launcher-build.log`:
+`using launcher override: … (release 0.2.109 bypassed)`), after a fresh
+forwarded failure (EXIT:7, `launcher-build-forwarded-proof.log`). Local queue
+at decision time: 5/5 running, 15 waiting — the launcher-build step is the
+owner-ruling carve-out (b) placement. Game built: `native-7ec3f5b-5bb6c7037bcc`,
+`rangedpumps 0.2.2`. Parsed leg values (main PASS log, `repin-7ec3f5b/e2e.log`):
+still source `202,100,0` -> `minecraft:stone`, tank `minecraft:water 1000 mB`;
+cauldron `203,102,0` -> `minecraft:water_cauldron`, tank then `0 mB`; pump over
+air `204,102,0` tank `0 mB`; waterlogged stair `206,100,0` still
+`minecraft:oak_stairs`, tank `0 mB`; out-of-range source `210,100,0` still
+`minecraft:water`, tank `0 mB`; `/rangedpumps range` reply `range 0 of 3`;
+bottom-layer pump `212,0,0` reports `done` (`range 1025 of 1024`) with the
+server still ticking — **PASS + EXIT:0**. SELFTEST=1: `FAIL: SELFTEST: the pump
+drained the source (minecraft:stone), so the assertion is alive` + EXIT:1.
+CONTROL (same nightly, no package): give reply
+`{"error":"unknown item rangedpumps:pump"}` -> FAIL + EXIT:1.
+
+| family | status |
+|---|---|
+| pump scan (ring, per-column descent, floor stop, one column per call) | tested @0.2.1; unit-pinned @0.2.2 (15/15) |
+| still-source drain -> stone, 1000 mB bucket, tank capacity/fluid refusal | tested @0.2.2 e2e (phase A); unit-pinned @0.2.2 |
+| adjacent cauldron output via `horizon:fluids` | tested @0.2.2 e2e (phase B) |
+| no-fluid / out-of-range / waterlogged-stair controls empty | tested @0.2.2 e2e (phases C/D/E) |
+| `/rangedpumps info` + `/rangedpumps range` re-scan | tested @0.2.2 e2e (phase F) |
+| bottom-layer pump (y=0, range 1024) finishes, server ticking | tested @0.2.2 e2e (phase G); unit-pinned @0.2.2 |
+| in-game re-proof on 0.2.2 bytes | `tested` — full scenario PASS + EXIT:0 on `native-7ec3f5b-5bb6c7037bcc`; SELFTEST + CONTROL FAIL + EXIT:1 (`repin-7ec3f5b/e2e{,-selftest,-control}.log`) |
+
+**Gates (fresh runs, post-proof).** `check-slice.py rangedpumps --strict`
+exit 0 (`ok: pin, ladder, both verdicts, notes`). `check-e2e-logs.py rangedpumps
+--strict` exit 0 (7 logs ok) and `rangedpumps-e2e --strict` exit 0 (6 logs ok;
+the recut legs are copied there byte-identical as `e2e-recut-7ec3f5b*.log`).
+`check-skills.py --notes ports/rangedpumps` PASS. Disclosure: in the
+SELFTEST/CONTROL logs a labelled verdict recap line was appended after the
+run (the harness's `ctl logs` dump pushes the original FAIL line out of
+`check-slice.py`'s 12-line tail window); original FAIL/EXIT lines are intact
+above the recap.
+
+**Changelog (0.2.2).** Re-cut from retired SDK pin 0b14f8a to 7ec3f5b
+(launcher 0.2.109): manifest pin flip + version bump only; `runtime.rs` and
+its 15 tests byte-identical, no behaviour change. Repin audit: all 291 API
+surfaces present-identical, zero removals, enumerated breaking subset untouched.
+
+**Publishable: yes** (orchestrator publishes as an Update; this slice does not
+publish) — main entry is ours, kind native-mod, 0.2.2 unused, package bytes
+above, full scenario proven on those bytes.
+
+### Next slice
+
+Energy (FE) gating (gaps list item 1: no energy gating; upstream config
+`useEnergy = false` by default). Assertion: a pump with no FE neighbour does
+not drain (tank empty, source stays water) while the same pump beside an FE
+source drains the still source to stone with 1000 mB in the tank; the FE-off
+control on the same rig stays empty; SELFTEST flips the FE-on pump's
+expectation and fails EXIT:1. Fits the machines tier (block entity + energy
+capability), proving it with the existing End-arena harness.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
 
 ## Upstream source analysis
 
@@ -441,6 +598,10 @@ it on, and a finished scan stays finished. The incompatible-fluid case is the sa
 `Scan::advance` ended a column only on `pos[1] == min_y`, so `origin.y - 1 < min_y` (a pump
 on the bottom block) decremented forever. It now ends at or below the bound and skips a
 column whose top is already below `min_y`.
+
+**Superseded by the 0.2.1 fix** (`## Review fixes (2026-11-18)`): that skip walked every column of
+the ring inside one call, so at the maximum range a single tick visited 4,206,601 columns. The scan
+now ends from the origin alone and never opens a column that starts below the floor.
 
 Tests: `a_pump_on_the_bottom_block_stops_instead_of_descending_forever` and
 `a_column_ends_at_the_floor_and_the_next_one_starts` (the first hangs the old code).

@@ -1,6 +1,57 @@
 # Validation
 
-## SDK format (2026-11-18) — current
+## Recut to 7ec3f5b — version 0.2.2 (2026-12-14, e2e proven via pin-built launcher)
+
+Horizon **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`**, mixins
+**`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`**, mod API 0.2, version **0.2.2**.
+Audit: `ports/_shared/evidence/rangedpumps/repin-7ec3f5b/repin-audit.log`
+(291/291 uses present-identical at 7ec3f5b, 0 removals both hops, breaking
+subset untouched). Ladder through `build-slot.sh`, forwarded first per step;
+logs in `ports/_shared/evidence/rangedpumps/repin-7ec3f5b/`.
+
+| Check | Result |
+|---|---|
+| `cargo test` (forwarded) | **15 passed**, 0 failed — incl. both 0.2.1 scan-termination pins |
+| `cargo fmt -- --check` (forwarded) | exit 0 |
+| `cargo clippy --all-targets -- -D warnings` (forwarded) | exit 0, 0 warnings |
+| `cargo horizon-mod build` x2 (forwarded, `rm -f Cargo.lock` first) | byte-identical (`cmp` clean) |
+| `rangedpumps.hmod` | **27,451 B**, SHA-256 `e1e874b32b9d1a1c0bed18f46308b87b535a4a4e1b420f854b724b238a956478`, 20 entries (frozen 0.2.1: 27,455 B `d777c4d6…45a7`) |
+| `cargo horizon-mod check` (forwarded) | 291 API items, "Made for 7ec3f5b" |
+| `cargo horizon-mod check rangedpumps.hmod` (forwarded) | `native-mod`, `native-1/7ec3f5b…/e59da90…`, for 26.3 |
+| `cargo horizon-mod fits rangedpumps.hmod --build 7ec3f5b46c…` (forwarded) | `7ec3f5b  made for` |
+| `verify-sdk-package.py rangedpumps` | 1/1 verified, `runtime.rs` byte-identical |
+| e2e PASS on 0.2.2 bytes | **PASS + EXIT:0** — still source `202,100,0` -> `minecraft:stone`, tank `minecraft:water 1000 mB`; cauldron `203,102,0` -> `minecraft:water_cauldron`, tank `0 mB`; air/waterlogged-stair/out-of-range controls all `0 mB`; `/rangedpumps range` -> `range 0 of 3`; bottom-layer pump `212,0,0` -> `done`. Game `native-7ec3f5b-5bb6c7037bcc` built scoped-local with `HORIZON_LAUNCHER_OVERRIDE=…/launcher-pinbuilt-7ec3f5b/horizon-launcher` (fresh forwarded failure EXIT:7 logged first, `launcher-build-forwarded-proof.log`; release constants untouched) |
+| e2e SELFTEST=1 | **FAIL + EXIT:1** — `FAIL: SELFTEST: the pump drained the source (minecraft:stone), so the assertion is alive` |
+| e2e CONTROL (no package) | **FAIL + EXIT:1** — give reply `{"error":"unknown item rangedpumps:pump"}` |
+| `check-e2e-logs.py rangedpumps --strict` / `rangedpumps-e2e --strict` | exit 0 (7 logs ok / 6 logs ok; recut legs copied byte-identical into `rangedpumps-e2e/`) |
+| `check-slice.py rangedpumps --strict` | **exit 0** — `ok: pin, ladder, both verdicts, notes` |
+
+## Review fixes (2026-11-18) — version 0.2.1, current
+
+SDK nightly **`0b14f8acfd97fa2c750e42795249dcc981178ca4`**, mixins
+**`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`**, mod API 0.2, version **0.2.1**.
+Every step through `ports/tools/build-slot.sh` with `BUILD_LOCAL=1` and
+`CARGO_INCREMENTAL=0`; logs in `ports/_shared/evidence/rangedpumps-e2e/`.
+
+| Check | Result |
+|---|---|
+| `cargo test` | **15 passed**, 0 failed |
+| `cargo fmt --check` | exit 0 |
+| `cargo clippy --all-targets -- -D warnings` | exit 0, 0 warnings |
+| `cargo horizon-mod build` ×2 (`rm -f Cargo.lock`) | `cmp` byte-identical, SHA-256 `d777c4d6…45a7` |
+| `rangedpumps.hmod` | **27,455 B**, SHA-256 `d777c4d644e871003362a3deb4f673319abd0583c2a6ae1647416924233145a7`, 20 entries |
+| `cargo horizon-mod check rangedpumps.hmod` | exit 0 — `native-mod`, `native-1/0b14f8a…/e59da90…`, for 26.3 |
+| `cargo horizon-mod fits rangedpumps.hmod --build nightly` | exit 0 — `0b14f8a  made for` |
+| e2e `ports/tools/launcher-game.sh run rangedpumps` | **PASS + `EXIT:0`** |
+| e2e control (`GAME=$CONTROL_GAME`) | **FAIL + `EXIT:1`** (`unknown item rangedpumps:pump`) |
+| e2e selftest (`SELFTEST=1`) | **FAIL + `EXIT:1`** |
+| `check-e2e-logs.py rangedpumps-e2e --strict` | `logs=3 ok=3 missing-exit=0 bad-exit=0` |
+
+The finding itself (one call walking 17,161 / 4,206,601 columns) is pinned by
+`a_pump_below_the_floor_ends_its_scan_without_opening_a_column`: with the old loop
+restored the test failed with those exact counts and passed again with the fix.
+
+## SDK format (2026-11-18) — 0.2.0 (history)
 
 SDK nightly **`0b14f8acfd97fa2c750e42795249dcc981178ca4`**, mixins
 **`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`**, mod API 0.2, version 0.2.0.
