@@ -291,6 +291,75 @@ impl PumpState {
     }
 }
 
+/// The server settings this slice carries (upstream `ServerConfig` subset:
+/// `range` and `speed`, the keys a BE tick reads every move).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerConfig {
+    /// Upstream `range` (0..=1024, default 64): the ring radius a fresh pump
+    /// scans to; a per-pump `/rangedpumps range` still overrides per block.
+    pub range: i32,
+    /// Upstream `speed` (0..=1024, default 8): ticks per scan move; 0 moves
+    /// every tick.
+    pub speed: u32,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            range: DEFAULT_RANGE,
+            speed: SPEED_TICKS,
+        }
+    }
+}
+
+/// Parse the server file's `key = value` lines over the defaults, clamping to
+/// upstream's ranges; unparsable lines keep the current value.
+pub fn parse_config(text: &str) -> ServerConfig {
+    let mut config = ServerConfig::default();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "range" => {
+                if let Ok(value) = value.parse::<i64>() {
+                    config.range = value.clamp(0, i64::from(MAX_RANGE)) as i32;
+                }
+            }
+            "speed" => {
+                if let Ok(value) = value.parse::<i64>() {
+                    config.speed = value.clamp(0, i64::from(MAX_RANGE)) as u32;
+                }
+            }
+            _ => {}
+        }
+    }
+    config
+}
+
+/// The file the game writes when `config/rangedpumps-server.toml` is missing:
+/// upstream's keys at this port's defaults.
+pub fn format_config(config: &ServerConfig) -> String {
+    format!(
+        "# Ranged Pumps (Horizon) — server settings.\n\
+         # The ring radius a fresh pump scans to (0-1024).\n\
+         range = {}\n\
+         # Ticks per scan move (0-1024; 0 moves every tick).\n\
+         speed = {}\n",
+        config.range, config.speed
+    )
+}
+
+/// The effective move period: upstream treats speed 0 as "every tick".
+pub fn move_period(speed: u32) -> u32 {
+    if speed == 0 { 1 } else { speed }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +697,45 @@ mod tests {
         assert_eq!(energy_after_drain(50), 0);
         assert_eq!(energy_after_drain(0), 0);
         assert_eq!(energy_after_drain(ENERGY_CAPACITY), ENERGY_CAPACITY - 100);
+    }
+
+    #[test]
+    fn config_defaults_apply_without_a_file() {
+        assert_eq!(parse_config(""), ServerConfig::default());
+        assert_eq!(
+            parse_config("nonsense\nrange = banana\nspeed = soon\n"),
+            ServerConfig::default()
+        );
+        assert_eq!(ServerConfig::default().range, 64);
+        assert_eq!(ServerConfig::default().speed, 8);
+    }
+
+    #[test]
+    fn config_values_clamp_to_the_upstream_ranges() {
+        let clamped = parse_config("range = 99999\nspeed = -3\n");
+        assert_eq!(clamped.range, 1024);
+        assert_eq!(clamped.speed, 0);
+        assert_eq!(parse_config("range = -1\n").range, 0);
+        assert_eq!(parse_config("speed = 99999\n").speed, 1024);
+    }
+
+    #[test]
+    fn config_round_trips_through_format() {
+        let config = ServerConfig {
+            range: 3,
+            speed: 64,
+        };
+        let text = format_config(&config);
+        assert!(text.contains("range = 3"), "formatted config:\n{text}");
+        assert!(text.contains("speed = 64"), "formatted config:\n{text}");
+        assert_eq!(parse_config(&text), config);
+    }
+
+    #[test]
+    fn speed_zero_means_move_every_tick() {
+        assert_eq!(move_period(0), 1);
+        assert_eq!(move_period(1), 1);
+        assert_eq!(move_period(8), 8);
     }
 
     #[test]

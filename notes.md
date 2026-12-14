@@ -555,6 +555,67 @@ EXIT:1. Fits machines tier, same harness.
 
 Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
 
+## Server config surface (0.2.5, 2026-12-14)
+
+Gate log first: `ports/_shared/evidence/rangedpumps/configgate/gate-config.log` (upstream
+clone read @ 13da16f, then deleted). Upstream: `ServerConfig.java:24-35` range 64
+(0..1024), speed 8 (0..1024), tankCapacity 32000 mB, energyCapacity 32000, per-move 0,
+per-drain 100, useEnergy true; registered `ModConfig.Type.SERVER` (`RangedPumps.java:47`),
+read live in the BE tick (`getSpeed` :85-86, `getRange` :173/:229, energy reads :132/:158/:182).
+Pin surface measured: `register_configs` + `Config::new(id, ConfigKind::Server, defaults)`
+-> `config/<id>-server.toml`, `config_loading`/`config_reloading` hand the text back;
+sibling precedent bhc end-to-end (shared `Arc<Mutex<ServerConfig>>`, Parts read it per tick).
+
+Scope landed (minimal subset, stated): **range + speed only**. `runtime.rs` gains
+`ServerConfig{range, speed}` with upstream defaults/clamps, `parse_config`/`format_config`
+(key=value lines, bhc shape), `move_period` (speed 0 = every tick, upstream semantics);
+runtime sha256 `ca4557da…` (0.2.4) -> `e49c182b…` (recorded). Glue mirrors bhc: shared
+config state, `register_configs` writes our defaults to
+`config/rangedpumps-server.toml`, loading/reloading reparse into the shared cell; tick
+uses `move_period(config.speed)`, fresh pumps default their per-block max from
+`config.range` (the `/rangedpumps range` command still overrides per block — the
+recorded deviation from gap 3 remains, now layered over the config default).
+Deferred: `useEnergy` (fill-to-full makes buffer readback timing-dependent; needs its
+own leg), tank/energy capacities and costs and replacement block (constants already
+match upstream defaults).
+
+Proof (game `native-7ec3f5b-d6bb0f20c9ec`, pin-built launcher override after fresh
+forwarded EXIT:7; two launches in one harness run): K0 defaults with no pre-existing
+file — fresh pump info `range 0 of 64, scan 232, 99, 0` (speed-8 cadence, ≥2 advances
+past the first column after ~24 ticks). Harness finds the game-written
+`rangedpumps-server.toml` under the scratch home, rewrites `range = 3`, `speed = 64`,
+relaunches the same world: K1 fresh pump info `range 0 of 3, scan 236, 101, 0`
+(configured maximum parsed exact; speed-64 cadence still on the first column).
+SELFTEST_CONFIG=1 flips K1's range expectation: FAIL naming observed `'3'` EXIT:1.
+Legs A–J green in the same run; SELFTEST=1 / SELFTEST_REDSTONE=1 / CONTROL FAIL
+EXIT:1 as before. Logs in `repin-7ec3f5b/e2e*.log` (0.2.4 legs kept as `e2e-0.2.4*.log`;
+labelled verdict recaps appended after the runs, as before).
+
+Coverage: gap 3 **partially resolved** (global range default via server config;
+per-block override remains the port's deviation), gap 4 **partially resolved**
+(range/speed configurable; tank/energy/replace/useEnergy remain constants).
+Changelog (0.2.5). Server config landed for range and speed: a fresh world gets
+`config/rangedpumps-server.toml` with the upstream defaults (range 64, speed 8),
+editing it moves every fresh pump's default maximum and the global scan cadence,
+and reloading re-reads it live. Per-pump range commands and all other behaviour
+are unchanged.
+
+**Publishable: yes** (orchestrator publishes as an Update; this slice does not
+publish). Gates fresh: check-slice exit 0; check-e2e-logs both forms exit 0
+(34 / 18 logs); verify-sdk-package 1/1.
+
+### Next slice
+
+Remaining rendering gap (gap 5): no custom renderer — the carried 1.3.0 cube
+model/textures render as a plain content block. Gate first: block-entity renderer
+registration surface at 7ec3f5b for a mod BE (register_block_entity_renderers or
+equivalent Part) and what geometry it can draw. Assertion if expressible:
+offscreen screenshot of the placed pump shows its modelled tank/state beyond the
+static cube (parsed pixel/image-read comparison vs a stone control in the same
+frame); SELFTEST flips the expectation -> FAIL EXIT:1. Else blocked(<symbol>).
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
 ## Upstream source analysis
 
 - Repository: <https://github.com/refinedmods/rangedpumps> (MIT), commit

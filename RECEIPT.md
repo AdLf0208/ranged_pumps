@@ -1,11 +1,11 @@
-# Package receipt — rangedpumps 0.2.4
+# Package receipt — rangedpumps 0.2.5
 
 | field | value |
 |---|---|
-| version | `0.2.4` |
+| version | `0.2.5` |
 | file | `rangedpumps.hmod` |
-| bytes | 28,769 |
-| sha256 | `cd8820e502a30a8cb65e0c749061f0132608e3d3301e0cbfe82c8e6a328837af` |
+| bytes | 31,225 |
+| sha256 | `9cde43c8afbbb1a658f2fc2345d300cdec039dc15fcaef811546ccc39e4421fc` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `7ec3f5b46c2cd06bff377e8080bffef3e7edff19` |

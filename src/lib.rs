@@ -11,18 +11,34 @@
 //! through the `horizon:fluids` capability and filled with `ResourceHandler::insert_any`.
 mod runtime;
 
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
 use mod_api::{
     self, BlockEntityPart, BlockEntityRef, BlockEntityTickEvent, BlockEntityTicksEvent, BlockPart,
-    BlockUpdateFlags, Capability, Command, CommandArgumentValue, Compound, Direction, FLUIDS, Flow,
-    FluidResource, FluidStack, Hooks, HostTransaction, InteractionResult, LevelRef,
-    ModEnergyBuffer, ModFluidTanks, RegisterCommandsEvent, Registrar, RegistrationContext,
-    ResourceHandler, RunModCommandEvent, ServerHost, Tag, Text, UseWithoutItemEvent,
+    BlockUpdateFlags, Capability, Command, CommandArgumentValue, Compound, Config as ModConfig,
+    ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, Direction, FLUIDS, Flow,
+    FluidResource, FluidStack, Hooks, HostSide, HostTransaction, InteractionResult, LevelRef,
+    ModEnergyBuffer, ModFluidTanks, RegisterCommandsEvent, RegisterConfigsEvent, Registrar,
+    RegistrationContext, ResourceHandler, RunModCommandEvent, ServerHost, Tag, Text,
+    UseWithoutItemEvent,
 };
 
 use runtime::{
-    DEFAULT_RANGE, ENERGY_CAPACITY, MAX_RANGE, Pos, PumpState, SPEED_TICKS, Scan, TANK_CAPACITY,
-    Tank, energy_after_drain, source_fluid,
+    ENERGY_CAPACITY, MAX_RANGE, Pos, PumpState, Scan, ServerConfig, TANK_CAPACITY, Tank,
+    energy_after_drain, format_config, move_period, parse_config, source_fluid,
 };
+
+/// The server settings file (`config/rangedpumps-server.toml`, NeoForge's
+/// `ModConfig.Type.SERVER` name for this mod id).
+const CONFIG_FILE: &str = "rangedpumps-server.toml";
+
+/// The server settings the hooks and the pump Part share (the bhc pattern:
+/// defaults until `config_loading` hands the file back).
+type Shared = Arc<Mutex<ServerConfig>>;
+
+fn lock(shared: &Shared) -> MutexGuard<'_, ServerConfig> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The block and its item.
 const PUMP: &str = "rangedpumps:pump";
@@ -111,11 +127,11 @@ fn write_scan(nbt: &mut Compound, scan: &Scan) {
     }
 }
 
-/// The pump's configured ring radius (upstream `ServerConfig.range`); this port keeps it per
-/// block so a pump's range can be set and read in game.
-fn configured_range(nbt: &Compound) -> i32 {
+/// The pump's configured ring radius: the per-block `/rangedpumps range` value
+/// when set, else the server config's `range` (upstream's global default).
+fn configured_range(nbt: &Compound, default_range: i32) -> i32 {
     int(nbt, "configuredRange")
-        .unwrap_or(DEFAULT_RANGE)
+        .unwrap_or(default_range)
         .clamp(0, MAX_RANGE)
 }
 
@@ -181,9 +197,9 @@ fn pump_at(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) -> Option<Block
 }
 
 /// The state and tank a pump reports, as upstream's `PumpState` line and tank line.
-fn readout(nbt: &Compound, pos: Pos, signal: bool) -> (String, String) {
+fn readout(nbt: &Compound, pos: Pos, signal: bool, default_range: i32) -> (String, String) {
     let scan = read_scan(nbt);
-    let max_range = configured_range(nbt);
+    let max_range = configured_range(nbt, default_range);
     let tank = read_tank(nbt);
     let energy = read_energy(nbt);
     let state_line = match PumpState::of(&scan, max_range, &tank, energy, signal) {
@@ -215,9 +231,9 @@ fn readout(nbt: &Compound, pos: Pos, signal: bool) -> (String, String) {
 }
 
 /// `/rangedpumps info`'s one-line summary of a pump.
-fn info_line(nbt: &Compound, pos: Pos, signal: bool) -> String {
+fn info_line(nbt: &Compound, pos: Pos, signal: bool, default_range: i32) -> String {
     let scan = read_scan(nbt);
-    let max_range = configured_range(nbt);
+    let max_range = configured_range(nbt, default_range);
     let tank = read_tank(nbt);
     let energy = read_energy(nbt);
     let label = match PumpState::of(&scan, max_range, &tank, energy, signal) {
@@ -300,12 +316,16 @@ fn push_output(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, tank: &Tank
 
 /// One server tick of a pump: every `SPEED_TICKS`, advance the scan and drain a still source
 /// block into the tank; then push the tank into the neighbours.
-fn pump_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+fn pump_tick(
+    host: &mut dyn ServerHost,
+    event: &mut BlockEntityTickEvent<'_>,
+    config: &ServerConfig,
+) {
     let Some(level) = in_place_level(host) else {
         return;
     };
     let pos = event.pos;
-    let max_range = configured_range(&event.entity.nbt);
+    let max_range = configured_range(&event.entity.nbt, config.range);
     let ticks = int(&event.entity.nbt, "ticks").unwrap_or(0).max(0) as u32;
     // Upstream drains only from the WORKING state: a neighbour signal is the
     // REDSTONE state and an empty buffer the ENERGY state; both freeze the scan
@@ -314,7 +334,7 @@ fn pump_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
     let signal = level.has_neighbor_signal(&*host, pos);
     if !signal
         && energy > 0
-        && ticks.is_multiple_of(SPEED_TICKS)
+        && ticks.is_multiple_of(move_period(config.speed))
         && let Some((min_y, _height)) = level.height(host)
     {
         let mut scan = read_scan(&event.entity.nbt);
@@ -367,8 +387,11 @@ fn pump_tick(host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
     );
 }
 
-/// The pump: its block entity (ticking, tank) and its block (the readout).
-struct Pump;
+/// The pump: its block entity (ticking, tank) and its block (the readout),
+/// sharing the server settings the way the bhc port shares its config.
+struct Pump {
+    config: Shared,
+}
 
 #[mod_api::horizon_part]
 impl BlockPart for Pump {
@@ -383,7 +406,8 @@ impl BlockPart for Pump {
         let entity = pump_at(host, level, pos)?;
         let data = entity.data(host)?;
         let signal = level.has_neighbor_signal(&*host, pos);
-        let (state_line, tank_line) = readout(&data, pos, signal);
+        let default_range = lock(&self.config).range;
+        let (state_line, tank_line) = readout(&data, pos, signal, default_range);
         let player = host.player(event.click.player)?;
         let _ = player.tell(host, Text::literal(state_line));
         let _ = player.tell(host, Text::literal(tank_line));
@@ -399,12 +423,24 @@ impl BlockEntityPart for Pump {
     }
 
     fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
-        pump_tick(host, event);
+        let config = *lock(&self.config);
+        pump_tick(host, event, &config);
     }
 }
 
 #[derive(Default)]
-struct Mod;
+struct Mod {
+    config: Shared,
+}
+
+impl Mod {
+    fn read_config(&self, file: &ConfigFile) {
+        if file.mod_id != "rangedpumps" || file.file != CONFIG_FILE {
+            return;
+        }
+        *lock(&self.config) = parse_config(&file.text);
+    }
+}
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
@@ -412,7 +448,12 @@ impl Hooks for Mod {
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
         let block = r.block_key(PUMP);
         let kind = r.block_entity_type("pump").blocks(&[PUMP]).build();
-        let _ = r.block_entity_part(&kind, Pump);
+        let _ = r.block_entity_part(
+            &kind,
+            Pump {
+                config: Arc::clone(&self.config),
+            },
+        );
         // One 32-bucket tank, every face reaches it, and only output is allowed (upstream's
         // tank refuses external insertion and lets a neighbour drain it).
         let all = vec![0usize];
@@ -442,6 +483,27 @@ impl Hooks for Mod {
                 extract_faces: [false; 6],
             },
         );
+    }
+
+    /// The server settings live in `config/rangedpumps-server.toml` (upstream's
+    /// `ModConfig.Type.SERVER` path): the game writes the defaults when the
+    /// file is missing and hands the text back at `config_loading`.
+    fn register_configs(&self, _host: HostSide, event: &mut RegisterConfigsEvent<'_>) {
+        let config = ModConfig::new(
+            "rangedpumps",
+            ConfigKind::Server,
+            &format_config(&ServerConfig::default()),
+        )
+        .file(CONFIG_FILE);
+        event.configs.push(config);
+    }
+
+    fn config_loading(&self, _host: HostSide, event: &mut ConfigLoadingEvent<'_>) {
+        self.read_config(event.config);
+    }
+
+    fn config_reloading(&self, _host: HostSide, event: &mut ConfigReloadingEvent<'_>) {
+        self.read_config(event.config);
     }
 
     /// `/rangedpumps info|range`.
@@ -494,7 +556,8 @@ impl Hooks for Mod {
                     return Flow::Cancel;
                 };
                 let signal = level.has_neighbor_signal(&*host, pos);
-                feedback(host, &info_line(&data, pos, signal));
+                let default_range = lock(&self.config).range;
+                feedback(host, &info_line(&data, pos, signal, default_range));
             }
             ["rangedpumps", "range"] => {
                 let Some(CommandArgumentValue::Integer(range)) = invocation.argument("range")

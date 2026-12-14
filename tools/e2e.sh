@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# In-game check for Ranged Pumps 0.2.4: the pump drains still sources into its
+# In-game check for Ranged Pumps 0.2.5: the pump drains still sources into its
 # 32-bucket tank, feeds a neighbouring fluid handler, and a pump on the
 # dimension's lowest buildable layer finishes its whole scan instead of walking
 # the ring. Energy gating (upstream `useEnergy`, default true): the pump's
@@ -49,6 +49,11 @@
 #     stays water, tank empty, buffer untouched, state `redstone`); removing
 #     the signal resumes the scan and the drain lands at exactly -100 FE.
 #     SELFTEST_REDSTONE=1 flips J's signalled-state expectation alone.
+#  K  server config: with no pre-existing file the defaults hold (fresh pump
+#     reports max range 64 and scans at speed 8); after the harness rewrites
+#     rangedpumps-server.toml (range=3, speed=64) and relaunches the same
+#     world, a fresh pump reports max range 3 and its scan is still on the
+#     first column after ~24 ticks. SELFTEST_CONFIG=1 flips K's range.
 #
 # SELFTEST=1 flips phase A's assertions (the cell must be stone; the buffer
 # must drop 500 -> 400 FE) so the run MUST fail, proving the scenario can fail.
@@ -161,9 +166,9 @@ arena() {
         fi
     done
     [ "$loaded" = true ] || fail "the End arena chunk never loaded"
-    ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $FLOOR -4 $((X0 + 20)) $FLOOR 4 minecraft:stone" >/dev/null
+    ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $FLOOR -4 $((X0 + 40)) $FLOOR 4 minecraft:stone" >/dev/null
     ctl wait 4 >/dev/null
-    ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $((FLOOR + 1)) -4 $((X0 + 20)) 110 4 minecraft:air" >/dev/null
+    ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $((FLOOR + 1)) -4 $((X0 + 40)) 110 4 minecraft:air" >/dev/null
     ctl wait 4 >/dev/null
     ctl command "execute in minecraft:the_end run kill @e[type=!player]" >/dev/null
     ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5" >/dev/null
@@ -351,4 +356,49 @@ echo "  signal removed: source -> $j2_cell; tank $j2_fluid $j2_amount mB; energy
 [ "$j2_amount" = "1000" ] || fail "after signal removal the tank holds $j2_amount mB, expected one bucket"
 [ "$j2_energy" = "400" ] || fail "after signal removal the buffer holds $j2_energy FE, expected 400 (500 - 100)"
 
-echo "PASS: a still water source under a pump became stone and filled its tank with one bucket, a cauldron beside it took that bucket, a pump over air, a waterlogged stair and a source outside a range-0 ring all stayed empty, /rangedpumps range re-scanned with the new maximum, a pump on the lowest buildable layer (range 1024, 4,206,601 columns) reported its scan done with the server still ticking, an unpowered pump left its source standing water with an empty tank in the energy state, a 50 FE pump drained once and clamped its buffer to 0 FE, and a signalled FE-charged pump left its source standing water with its buffer untouched in the redstone state until the signal was removed"
+range_max() { info "$1" "$2" "$3" | sed -n 's/.*range [0-9]* of \([0-9]*\),.*/\1/p'; }
+scan_y() { info "$1" "$2" "$3" | sed -n 's/.*, scan [0-9-]*, \([0-9-]*\), [0-9-]*,.*/\1/p'; }
+
+echo "== K0: defaults with no pre-existing config (range 64, speed 8) =="
+KX=$((X0 + 32))
+end_set "$KX" "$PUMP_Y" 0 rangedpumps:pump
+merge_energy "$KX" "$PUMP_Y" 0 500
+ctl wait 20 >/dev/null
+k0_line=$(info "$KX" "$PUMP_Y" 0)
+k0_range=$(echo "$k0_line" | sed -n 's/.*range [0-9]* of \([0-9]*\),.*/\1/p')
+k0_scany=$(echo "$k0_line" | sed -n 's/.*, scan [0-9-]*, \([0-9-]*\), [0-9-]*,.*/\1/p')
+echo "  $k0_line"
+[ "$k0_range" = "64" ] || fail "the default config range reads $k0_range, expected 64: $k0_line"
+[ -n "$k0_scany" ] && [ "$k0_scany" -le 99 ] || fail "default speed 8 scan y=$k0_scany after ~24 ticks, expected <= 99"
+
+echo "== K: relaunch with server config range=3, speed=64 =="
+ctl quit >/dev/null 2>&1 || true
+sleep 2
+cfg_found=0
+for cfg in $(find "$SCRATCH" -name 'rangedpumps-server.toml'); do
+    cfg_found=1
+    echo "  editing $cfg"
+    sed -i 's/^range = .*/range = 3/' "$cfg"
+    sed -i 's/^speed = .*/speed = 64/' "$cfg"
+    grep -E '^(range|speed) =' "$cfg" || true
+done
+[ "$cfg_found" = 1 ] || fail "no rangedpumps-server.toml was written under $SCRATCH (config registration missing)"
+launch
+arena
+KX2=$((X0 + 36))
+end_set "$KX2" "$PUMP_Y" 0 rangedpumps:pump
+merge_energy "$KX2" "$PUMP_Y" 0 500
+ctl wait 20 >/dev/null
+k_line=$(info "$KX2" "$PUMP_Y" 0)
+k_range=$(echo "$k_line" | sed -n 's/.*range [0-9]* of \([0-9]*\),.*/\1/p')
+k_scany=$(echo "$k_line" | sed -n 's/.*, scan [0-9-]*, \([0-9-]*\), [0-9-]*,.*/\1/p')
+echo "  $k_line"
+if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_CONFIG:-0}" = 1 ]; then
+    echo "(selftest: the configured pump must still report max range 64)"
+    [ "$k_range" = "64" ] || fail "SELFTEST: expected configured max range '64', observed '$k_range' — the config assertion is alive"
+else
+    [ "$k_range" = "3" ] || fail "the configured max range reads $k_range, expected 3: $k_line"
+    [ "$k_scany" = "101" ] || fail "configured speed 64 scan y=$k_scany after ~24 ticks, expected 101 (first column only)"
+fi
+
+echo "PASS: a still water source under a pump became stone and filled its tank with one bucket, a cauldron beside it took that bucket, a pump over air, a waterlogged stair and a source outside a range-0 ring all stayed empty, /rangedpumps range re-scanned with the new maximum, a pump on the lowest buildable layer (range 1024, 4,206,601 columns) reported its scan done with the server still ticking, an unpowered pump left its source standing water with an empty tank in the energy state, a 50 FE pump drained once and clamped its buffer to 0 FE, a signalled FE-charged pump left its source standing water with its buffer untouched in the redstone state until the signal was removed, and the server config defaults (range 64, speed 8) held with no file while range=3/speed=64 across a relaunch moved the reported maximum and froze the cadence on the first column"

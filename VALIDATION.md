@@ -1,5 +1,24 @@
 # Validation
 
+## Server config (range/speed) — version 0.2.5 (2026-12-14)
+
+Horizon **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`**, version **0.2.5**. Gate log:
+`ports/_shared/evidence/rangedpumps/configgate/gate-config.log`.
+
+| Check | Result |
+|---|---|
+| `cargo test` TDD red (forwarded) | fails: `ServerConfig`/`parse_config`/`format_config`/`move_period` missing (`sdk-test-red.log`) |
+| `cargo test` (forwarded) | **24 passed** — incl. config defaults/clamps/round-trip/speed-0; FE/redstone/scan pins green |
+| fmt / clippy (forwarded) | exit 0 / exit 0, 0 warnings |
+| `cargo horizon-mod build` x2 (forwarded) | byte-identical (`cmp` clean) |
+| `rangedpumps.hmod` | **31,225 B**, SHA-256 `9cde43c8afbbb1a658f2fc2345d300cdec039dc15fcaef811546ccc39e4421fc`, 20 entries (0.2.4: 28,769 B `cd8820e5…`) |
+| check / fits (forwarded) | 337 API items "Made for 7ec3f5b"; fits full-hash made for |
+| verify-sdk-package | 1/1 verified; runtime `e49c182b…` (0.2.4 `ca4557da…` + config rules, recorded) |
+| e2e PASS (override lease, game `native-7ec3f5b-d6bb0f20c9ec`, two launches) | **PASS + EXIT:0** — K0 defaults: `range 0 of 64, scan 232, 99, 0`; harness edits game-written `rangedpumps-server.toml` (range=3, speed=64), relaunches: K1 `range 0 of 3, scan 236, 101, 0`; legs A–J green same run |
+| e2e SELFTEST_CONFIG=1 | **FAIL + EXIT:1** — `expected configured max range '64', observed '3'` |
+| e2e SELFTEST / SELFTEST_REDSTONE / CONTROL | FAIL + EXIT:1 each (FE flip / redstone flip / unknown item) |
+| gates | check-slice exit 0; check-e2e-logs both forms exit 0 (34 / 18 logs ok) |
+
 ## Redstone pause — version 0.2.4 (2026-12-14)
 
 Horizon **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`**, version **0.2.4**. Gate log:
