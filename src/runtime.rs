@@ -30,6 +30,12 @@ pub fn energy_after_drain(amount: i32) -> i32 {
     amount.saturating_sub(ENERGY_PER_DRAIN).max(0)
 }
 
+/// The tank gauge's fill fraction for the render submit: amount over capacity,
+/// clamped to 0..=1 (0 draws nothing).
+pub fn tank_gauge(amount: i32) -> f32 {
+    amount.clamp(0, TANK_CAPACITY) as f32 / TANK_CAPACITY as f32
+}
+
 /// The saved state of one pump's scan (upstream `range`, `columnIndex`,
 /// `currentPos`). `range` starts at -1, which names the single column below
 /// the pump.
@@ -736,6 +742,15 @@ mod tests {
         assert_eq!(move_period(0), 1);
         assert_eq!(move_period(1), 1);
         assert_eq!(move_period(8), 8);
+    }
+
+    #[test]
+    fn the_tank_gauge_is_the_clamped_fill_fraction() {
+        assert_eq!(tank_gauge(0), 0.0);
+        assert_eq!(tank_gauge(16_000), 0.5);
+        assert_eq!(tank_gauge(TANK_CAPACITY), 1.0);
+        assert_eq!(tank_gauge(-5), 0.0);
+        assert_eq!(tank_gauge(99_999), 1.0);
     }
 
     #[test]

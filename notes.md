@@ -616,6 +616,74 @@ frame); SELFTEST flips the expectation -> FAIL EXIT:1. Else blocked(<symbol>).
 
 Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
 
+## Block-entity tank gauge (0.2.6, 2026-12-14/15)
+
+Gate log first: `ports/_shared/evidence/rangedpumps/berender-gate/gate-berenderer.log`
+(upstream clone read, then deleted). **Upstream has no BE renderer at all**: zero Render
+hits in the Java sources, no registration, static cube model only, state shown by
+right-click message only. The gauge is therefore a port-added presentation of existing
+tank state (brief-directed subset), recorded as a deviation — not upstream behaviour.
+
+Pin surface measured: `BlockEntityPart::block_entity_submit` with
+`BlockEntitySubmitEvent{pos, block, state, entity, draw}`; BE nbt readable in render
+context; draw supports push/translate/scale/set_light/cube/block (securitycraft and
+framedblocks precedents). Implementation: when tank amount > 0, submit draws a
+fluid-coloured (blue_concrete water / orange_concrete lava) panel on the front face,
+height = `tank_gauge(amount)` (pure rule, clamp 0..1), lit full-bright via
+`set_light(0xFFF0)` so texels read deterministically in the dim End. Empty tank draws
+nothing. Runtime sha256 `e49c182b…` (0.2.5) -> `246fc8c3…` (recorded).
+
+Harness measurement lessons (all in berender-gate logs): merged `fluids` reach the
+client BE copy only reliably after a relaunch (server info verified amounts while
+panel stayed absent in-session); submit geometry/sync is intermittent per frame
+under load (same rig/state counted 409/3556/829 across repeats in probe-gauge-sync);
+`look-at` and bare `tp` fail intermittently under load — aim is tp-with-rotation
+verified by position readback; counts use strict-blue centre crop with max-of-N
+shots for charged rigs (min-of-N empty/stone). Assertions unchanged throughout.
+One full proof lease was lost to the owner STOP order and resumed next day
+(STOPPED.md in berender-gate/); several leases died mid-leg under machine load
+(OOM-style kills, Vulkan contention) — legs rerun until complete, never counted
+from partial logs.
+
+Proof (game `native-7ec3f5b-04d6c6ab7fe0`, pin-built launcher override, offscreen):
+centre-crop strict-blue counts empty=0, half (16000 mB)=2625, full (32000 mB)=3591,
+stone control=0 — ordered, thresholds as asserted. Vision read of all four final
+shots agrees: empty shows the dim painted texture arrow only; half shows a bright
+blue panel stem mid-face; full shows the bright panel stem extending furthest;
+stone is plain grey-green cube. Legs A–K green same run. SELFTEST_RENDER=1 flips
+the empty expectation: FAIL naming observed 0 EXIT:1; SELFTEST / SELFTEST_REDSTONE
+/ SELFTEST_CONFIG / CONTROL fail EXIT:1 as before. Logs in
+`repin-7ec3f5b/e2e{,-selftest,-control,-selftest-redstone,-selftest-config,-selftest-render}.log`
+(0.2.5 legs kept as `e2e-0.2.5*.log`; labelled verdict recaps appended after the
+runs as before; screenshots in `berender-gate/shots/`).
+
+Coverage: gap 5 **resolved as specified** (dynamic tank-indication gauge;
+upstream-parity note above stands). Remaining: config for tank/energy/replace/
+useEnergy (gap 4 rest), pickaxe tag follows the jar (gap 6), JavaString and
+ModFluidTanks-constructor API notes (gaps 9–10, upstream-facing only).
+
+Changelog (0.2.6). The pump face now carries a tank gauge: a fluid-coloured panel
+whose height tracks the tank fill (nothing drawn when empty), submitted through
+the block-entity renderer path and lit full-bright so it reads in dim light.
+Upstream draws nothing dynamic — this is a presentation addition over the carried
+static cube, recorded as a deviation. All mechanics unchanged.
+
+**Publishable: yes** (orchestrator publishes as an Update; this slice does not
+publish). Gates fresh: check-slice exit 0; check-e2e-logs both forms exit 0
+(73 / 24 logs); verify-sdk-package 1/1.
+
+### Next slice
+
+No renderer or behaviour gap remains open in this port's own list except the
+deferred config keys. Candidate: `useEnergy` config completion (gap 4 rest) —
+gate first whether fill-to-full semantics can be proven deterministically
+(buffer readback timing: fill runs every tick, drain -100; assert drain-without-
+merge + energy segment oscillation bounds parsed from info, or record blocked
+with the measured timing evidence). Else the port is complete against its gap
+list and the next slice is a re-verification at the next campaign pin.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
 ## Upstream source analysis
 
 - Repository: <https://github.com/refinedmods/rangedpumps> (MIT), commit

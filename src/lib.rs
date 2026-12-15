@@ -14,18 +14,18 @@ mod runtime;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mod_api::{
-    self, BlockEntityPart, BlockEntityRef, BlockEntityTickEvent, BlockEntityTicksEvent, BlockPart,
-    BlockUpdateFlags, Capability, Command, CommandArgumentValue, Compound, Config as ModConfig,
-    ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, Direction, FLUIDS, Flow,
-    FluidResource, FluidStack, Hooks, HostSide, HostTransaction, InteractionResult, LevelRef,
-    ModEnergyBuffer, ModFluidTanks, RegisterCommandsEvent, RegisterConfigsEvent, Registrar,
-    RegistrationContext, ResourceHandler, RunModCommandEvent, ServerHost, Tag, Text,
-    UseWithoutItemEvent,
+    self, BlockEntityPart, BlockEntityRef, BlockEntitySubmitEvent, BlockEntityTickEvent,
+    BlockEntityTicksEvent, BlockPart, BlockUpdateFlags, Capability, ClientHost, Command,
+    CommandArgumentValue, Compound, Config as ModConfig, ConfigFile, ConfigKind,
+    ConfigLoadingEvent, ConfigReloadingEvent, Direction, FLUIDS, Flow, FluidResource, FluidStack,
+    Hooks, HostSide, HostTransaction, InteractionResult, LevelRef, ModEnergyBuffer, ModFluidTanks,
+    RegisterCommandsEvent, RegisterConfigsEvent, Registrar, RegistrationContext, ResourceHandler,
+    RunModCommandEvent, ServerHost, Tag, Text, UseWithoutItemEvent,
 };
 
 use runtime::{
     ENERGY_CAPACITY, MAX_RANGE, Pos, PumpState, Scan, ServerConfig, TANK_CAPACITY, Tank,
-    energy_after_drain, format_config, move_period, parse_config, source_fluid,
+    energy_after_drain, format_config, move_period, parse_config, source_fluid, tank_gauge,
 };
 
 /// The server settings file (`config/rangedpumps-server.toml`, NeoForge's
@@ -425,6 +425,33 @@ impl BlockEntityPart for Pump {
     fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
         let config = *lock(&self.config);
         pump_tick(host, event, &config);
+    }
+
+    /// The tank gauge (port-added presentation; upstream renders nothing dynamic):
+    /// a fluid-coloured panel on the front face whose height is the tank's fill
+    /// fraction. An empty tank draws nothing — the carried cube model shows.
+    fn block_entity_submit(&self, host: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
+        let tank = read_tank(&event.entity.nbt);
+        let level = tank_gauge(tank.amount);
+        if level <= 0.0 {
+            return;
+        }
+        let block_id = if tank.fluid.as_deref() == Some("minecraft:lava") {
+            "minecraft:orange_concrete"
+        } else {
+            "minecraft:blue_concrete"
+        };
+        let Some(key) = host.block_key(block_id) else {
+            return;
+        };
+        event.draw.push();
+        // Full-bright light (sky 15 << 4 | block 15 << 12): the End face sits in
+        // dim light where concrete texels fall near any counting threshold.
+        event.draw.set_light(0xFFF0);
+        event.draw.translate([0.42, 0.08, 1.0]);
+        event.draw.scale([0.16, 0.84 * level, 0.05]);
+        let _ = event.draw.block(key, &[]);
+        event.draw.pop();
     }
 }
 

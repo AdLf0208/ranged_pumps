@@ -1,5 +1,26 @@
 # Validation
 
+## BE tank gauge — version 0.2.6 (2026-12-14/15)
+
+Horizon **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`**, version **0.2.6**. Gate log:
+`ports/_shared/evidence/rangedpumps/berender-gate/gate-berenderer.log` (upstream has
+no BE renderer — zero Render hits; gauge is a recorded port-added presentation).
+STOPPED.md in the same dir records the owner-order pause mid-proof and resume.
+
+| Check | Result |
+|---|---|
+| `cargo test` TDD red (forwarded) | fails: `tank_gauge` missing (`sdk-test-red.log`) |
+| `cargo test` (forwarded) | **25 passed** — incl. `the_tank_gauge_is_the_clamped_fill_fraction`; all prior pins green |
+| fmt / clippy (forwarded) | exit 0 / exit 0, 0 warnings |
+| `cargo horizon-mod build` x2 (forwarded) | byte-identical (`cmp` clean) |
+| `rangedpumps.hmod` | **32,496 B**, SHA-256 `8ebce3cbae5c545b94f184de37f65dccd27b422bfd3a482cae015daabdf2ef39`, 20 entries (0.2.5: 31,225 B `9cde43c8…`) |
+| check / fits (forwarded) | 366 API items "Made for 7ec3f5b"; fits full-hash made for |
+| verify-sdk-package | 1/1 verified; runtime `246fc8c3…` (0.2.5 `e49c182b…` + tank_gauge, recorded) |
+| e2e PASS (override lease, game `native-7ec3f5b-04d6c6ab7fe0`) | **PASS + EXIT:0** — legs A–K green; L offscreen centre-crop strict-blue: empty=0, half=2625, full=3591, stone=0 (ordered; vision-read shots agree: texture-only / mid panel / tallest panel / plain stone) |
+| e2e SELFTEST_RENDER=1 | **FAIL + EXIT:1** — `empty-gauge blue=0, expected >= 300` |
+| e2e SELFTEST / REDSTONE / CONFIG / CONTROL | FAIL + EXIT:1 each (FE flip / redstone flip / config flip / unknown item) |
+| gates | check-slice exit 0; check-e2e-logs both forms exit 0 (73 / 24 logs ok) |
+
 ## Server config (range/speed) — version 0.2.5 (2026-12-14)
 
 Horizon **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`**, version **0.2.5**. Gate log:

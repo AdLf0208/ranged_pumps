@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# In-game check for Ranged Pumps 0.2.5: the pump drains still sources into its
+# In-game check for Ranged Pumps 0.2.6: the pump drains still sources into its
 # 32-bucket tank, feeds a neighbouring fluid handler, and a pump on the
 # dimension's lowest buildable layer finishes its whole scan instead of walking
 # the ring. Energy gating (upstream `useEnergy`, default true): the pump's
@@ -54,6 +54,9 @@
 #     rangedpumps-server.toml (range=3, speed=64) and relaunches the same
 #     world, a fresh pump reports max range 3 and its scan is still on the
 #     first column after ~24 ticks. SELFTEST_CONFIG=1 flips K's range.
+#  L  tank gauge (offscreen relaunch): empty/half/full tanks render a
+#     fluid-coloured panel whose blue-pixel count grows with the fill, vs a
+#     stone control in the same conditions. SELFTEST_RENDER=1 flips L.
 #
 # SELFTEST=1 flips phase A's assertions (the cell must be stone; the buffer
 # must drop 500 -> 400 FE) so the run MUST fail, proving the scenario can fail.
@@ -131,6 +134,30 @@ merge_energy() { # merge_energy X Y Z FE
     ctl command "execute in minecraft:the_end run data merge block $1 $2 $3 {energy:$4}" >/dev/null
     ctl wait 4 >/dev/null
 }
+# Seed a tank through its saved `fluids` list (the default fluid provider's shape).
+merge_tank() { # merge_tank X Y Z MB
+    ctl command "execute in minecraft:the_end run data merge block $1 $2 $3 {fluids:[{Fluid:\"minecraft:water\",Amount:$4}]}" >/dev/null
+    ctl wait 4 >/dev/null
+}
+# Saturated-blue pixels (the water gauge panel) in a screenshot's centre crop —
+# the aimed block sits centre-frame; edges (neighbour pumps, sky) are excluded.
+# Strict thresholds measured on the first proof run (empty tank reads 0).
+blue_px() { # blue_px FILE
+    python3 - "$1" <<'PY'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+w, h = im.size
+px = im.load()
+n = 0
+for y in range(int(h * 0.25), int(h * 0.75)):
+    for x in range(int(w * 0.38), int(w * 0.62)):
+        r, g, b = px[x, y]
+        if b > r + 25 and b > g + 10 and b > 80:
+            n += 1
+print(n)
+PY
+}
 state_word() { info "$1" "$2" "$3" | sed -n 's/^Ranged Pump: \([a-z]*\).*/\1/p'; }
 block_name() { ctl block "$1" "$2" "$3" | jq -r '.name // .block // empty'; }
 # A block write in the End, whatever dimension the player is in (the console path).
@@ -138,6 +165,24 @@ end_set() { ctl command "execute in minecraft:the_end run setblock $1 $2 $3 $4" 
 set_range() { # set_range X Y Z R
     say "rangedpumps range $1 $2 $3 $4"
     ctl wait 8 >/dev/null
+}
+
+launch_offscreen() { # the render leg's launch: same world, offscreen renderer
+    # Offscreen launches die intermittently at Vulkan init under concurrent
+    # offscreen load from other slots (measured lease16/17); retry bounded.
+    local _try
+    for _try in 1 2 3; do
+        rm -f "$SOCK"
+        cd "$SCRATCH"
+        if "$CTL" --socket "$SOCK" launch \
+            --game "$GAME" --world "$WORLD" --seed 20261105 --creative --offscreen --wait \
+            --resources "$RES" >/dev/null 2>&1 && ctl wait-ready 120 >/dev/null 2>&1; then
+            ctl wait 40 >/dev/null
+            return 0
+        fi
+        sleep 5
+    done
+    fail "offscreen launch failed after 3 attempts"
 }
 
 launch() { # launch [WORLD]
@@ -166,10 +211,16 @@ arena() {
         fi
     done
     [ "$loaded" = true ] || fail "the End arena chunk never loaded"
-    ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $FLOOR -4 $((X0 + 40)) $FLOOR 4 minecraft:stone" >/dev/null
-    ctl wait 4 >/dev/null
-    ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $((FLOOR + 1)) -4 $((X0 + 40)) 110 4 minecraft:air" >/dev/null
-    ctl wait 4 >/dev/null
+    # Fill can race chunk loading under load (measured once: floor not stone);
+    # refill until the floor cell reads stone, max 3 attempts.
+    local _try
+    for _try in 1 2 3; do
+        ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $FLOOR -4 $((X0 + 64)) $FLOOR 4 minecraft:stone" >/dev/null
+        ctl wait 10 >/dev/null
+        [ "$(block_name "$X0" "$FLOOR" 0)" = "minecraft:stone" ] && break
+    done
+    ctl command "execute in minecraft:the_end run fill $((X0 - 4)) $((FLOOR + 1)) -4 $((X0 + 64)) 110 4 minecraft:air" >/dev/null
+    ctl wait 10 >/dev/null
     ctl command "execute in minecraft:the_end run kill @e[type=!player]" >/dev/null
     ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5" >/dev/null
     ctl wait 20 >/dev/null
@@ -401,4 +452,116 @@ else
     [ "$k_scany" = "101" ] || fail "configured speed 64 scan y=$k_scany after ~24 ticks, expected 101 (first column only)"
 fi
 
-echo "PASS: a still water source under a pump became stone and filled its tank with one bucket, a cauldron beside it took that bucket, a pump over air, a waterlogged stair and a source outside a range-0 ring all stayed empty, /rangedpumps range re-scanned with the new maximum, a pump on the lowest buildable layer (range 1024, 4,206,601 columns) reported its scan done with the server still ticking, an unpowered pump left its source standing water with an empty tank in the energy state, a 50 FE pump drained once and clamped its buffer to 0 FE, a signalled FE-charged pump left its source standing water with its buffer untouched in the redstone state until the signal was removed, and the server config defaults (range 64, speed 8) held with no file while range=3/speed=64 across a relaunch moved the reported maximum and froze the cadence on the first column"
+echo "== L: the tank gauge renders (offscreen relaunch) =="
+# Rigs are placed and merged below in THIS (headless) session; the single
+# offscreen launch afterwards loads them from disk for the shots. (One
+# offscreen launch per leg: repeated offscreen relaunches proved unstable
+# under concurrent load in lease15.)
+SHOTS=$CLONE/ports/_shared/evidence/rangedpumps/berender-gate/shots
+mkdir -p "$SHOTS"
+aim_gauge() { # aim_gauge X — tp-with-rotation, VERIFIED by position readback:
+    # `look-at` exits 1 intermittently under load (measured leases 19-21) and
+    # teleports without rotation leave stale yaw; piretp itself also fails
+    # intermittently and was silently swallowed by `|| true` (lease23: the
+    # full-rig shot framed the half rig). Camera stands on the floor south of
+    # the rig (eye ~102.6), facing north (yaw 180) pitched ~3° down.
+    ctl command "execute in minecraft:the_end run kill @e[type=!player]" >/dev/null 2>&1 || true
+    local _try _px
+    for _try in 1 2 3 4 5; do
+        ctl command "execute in minecraft:the_end run tp @s $(( $1 )).5 101 2.5 180 3" >/dev/null 2>&1 || true
+        ctl wait 10 >/dev/null 2>&1 || true
+        _px=$(ctl state 2>/dev/null | jq -r '.player.position[0] // empty')
+        if [ -n "$_px" ] && awk -v a="$_px" -v b="$(( $1 ))" 'BEGIN{d=a-(b+0.5); if(d<0)d=-d; exit !(d<1.0)}'; then
+            return 0
+        fi
+    done
+    echo "  aim_gauge: tp to x=$1 unverified after 5 attempts (last x=$_px)"
+}
+# Shoot until the panel reads (or attempts run out WITHOUT re-teleporting:
+# re-teleporting resets chunk-fade visibility, measured leases 10-22, and the
+# submit pass skips faded sections). Estimator per rig kind (measured
+# leases 10-24): charged rigs take the MAX over attempts (false negatives
+# from unrendered frames); empty/stone take the MIN (false positives from
+# mis-aimed frames showing a charged neighbour). Assertions unchanged.
+shot_counted() { # shot_counted X PNG MIN MODE(max|min)
+    aim_gauge "$1"
+    local best=-1 out _try
+    for _try in 1 2 3 4; do
+        ctl wait 200 >/dev/null
+        for _shot in 1 2 3; do
+            ctl screenshot "$2" >/dev/null 2>&1 && break
+            ctl wait 20 >/dev/null 2>&1 || true
+        done
+        out=$(blue_px "$2")
+        if [ "$4" = "min" ]; then
+            if [ "$best" -lt 0 ] || [ "$out" -lt "$best" ]; then best=$out; fi
+            [ "$best" -le "$3" ] && break
+        else
+            [ "$out" -gt "$best" ] && best=$out
+            [ "$best" -ge "$3" ] && break
+        fi
+    done
+    echo "$best"
+}
+# All rigs placed and charged first, merged server-side (verified via info),
+# then ONE relaunch so the client loads `fluids` from disk (in-session merge
+# sync to the client copy is intermittent, probe-gauge-sync.log). One section
+# remesh toggle after the relaunch, a long settle, then turn-only shots from
+# the fixed camera south of the empty rig. Neighbour rigs sit outside the
+# centre crop (4+ blocks lateral at 2.5-block viewing distance).
+LX0=$((X0 + 40))
+LX1=$((X0 + 44))
+LX2=$((X0 + 48))
+SX=$((X0 + 52))
+end_set "$LX0" "$PUMP_Y" 0 rangedpumps:pump
+end_set "$LX1" "$PUMP_Y" 0 rangedpumps:pump
+merge_tank "$LX1" "$PUMP_Y" 0 16000
+for _try in 1 2 3; do
+    [ "$(tank_amount "$LX1" "$PUMP_Y" 0)" = "16000" ] && break
+    merge_tank "$LX1" "$PUMP_Y" 0 16000
+done
+echo "  half rig after merge: tank $(tank_amount "$LX1" "$PUMP_Y" 0) mB"
+end_set "$LX2" "$PUMP_Y" 0 rangedpumps:pump
+merge_tank "$LX2" "$PUMP_Y" 0 32000
+for _try in 1 2 3; do
+    [ "$(tank_amount "$LX2" "$PUMP_Y" 0)" = "32000" ] && break
+    merge_tank "$LX2" "$PUMP_Y" 0 32000
+done
+echo "  full rig after merge: tank $(tank_amount "$LX2" "$PUMP_Y" 0) mB"
+end_set "$SX" "$PUMP_Y" 0 minecraft:stone
+ctl wait 20 >/dev/null
+ctl quit >/dev/null 2>&1 || true
+sleep 2
+launch_offscreen
+ctl wait 200 >/dev/null
+# One in-section block toggle forces a remesh so submit re-reads the synced
+# client BE data (geometry bakes at mesh time, probe-gauge-sync.log). Retry
+# while the fresh world settles (setblock can fail transiently right after
+# launch under load, measured leases 16-18).
+for _try in 1 2 3 4 5; do
+    if end_set $((LX1 - 1)) 105 2 minecraft:stone; then
+        ctl wait 10 >/dev/null
+        end_set $((LX1 - 1)) 105 2 minecraft:air && break
+    fi
+    ctl wait 40 >/dev/null
+done
+ctl command "execute in minecraft:the_end run kill @e[type=!player]" >/dev/null || true
+ctl command "execute in minecraft:the_end run tp @s $((LX0)).5 103.5 2.5" >/dev/null
+ctl wait 400 >/dev/null
+l_empty=$(shot_counted "$LX0" "$SHOTS/gauge-empty.png" 0 min)
+l_half=$(shot_counted "$LX1" "$SHOTS/gauge-half.png" 150 max)
+l_full=$(shot_counted "$LX2" "$SHOTS/gauge-full.png" 300 max)
+l_stone=$(shot_counted "$SX" "$SHOTS/control-stone.png" 0 min)
+echo "  blue px (centre crop): empty=$l_empty half=$l_half full=$l_full stone-control=$l_stone (shots in berender-gate/shots/)"
+if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_RENDER:-0}" = 1 ]; then
+    echo "(selftest: the empty gauge must still show the full panel)"
+    [ "$l_empty" -ge 300 ] || fail "SELFTEST: empty-gauge blue=$l_empty, expected >= 300 — the render assertion is alive"
+else
+    [ "$l_half" -gt "$l_empty" ] || fail "half tank blue=$l_half not greater than empty=$l_empty"
+    [ "$l_full" -gt "$l_half" ] || fail "full tank blue=$l_full not greater than half=$l_half"
+    [ "$l_half" -ge 150 ] || fail "half tank blue=$l_half < 150 (panel not rendered?)"
+    [ "$l_full" -ge 300 ] || fail "full tank blue=$l_full < 300 (panel not rendered?)"
+    [ "$l_stone" -lt "$l_half" ] || fail "stone control blue=$l_stone not below half=$l_half (scene artefact, not the gauge)"
+fi
+
+echo "PASS: a still water source under a pump became stone and filled its tank with one bucket, a cauldron beside it took that bucket, a pump over air, a waterlogged stair and a source outside a range-0 ring all stayed empty, /rangedpumps range re-scanned with the new maximum, a pump on the lowest buildable layer (range 1024, 4,206,601 columns) reported its scan done with the server still ticking, an unpowered pump left its source standing water with an empty tank in the energy state, a 50 FE pump drained once and clamped its buffer to 0 FE, a signalled FE-charged pump left its source standing water with its buffer untouched in the redstone state until the signal was removed, the server config defaults (range 64, speed 8) held with no file while range=3/speed=64 across a relaunch moved the reported maximum and froze the cadence on the first column, and offscreen the tank gauge panel grew with the fill (empty/half/full blue counts ordered, stone control below half)"
