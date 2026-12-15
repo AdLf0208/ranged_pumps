@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# In-game check for Ranged Pumps 0.2.6: the pump drains still sources into its
+# In-game check for Ranged Pumps 0.2.7: the pump drains still sources into its
 # 32-bucket tank, feeds a neighbouring fluid handler, and a pump on the
 # dimension's lowest buildable layer finishes its whole scan instead of walking
 # the ring. Energy gating (upstream `useEnergy`, default true): the pump's
@@ -57,6 +57,10 @@
 #  L  tank gauge (offscreen relaunch): empty/half/full tanks render a
 #     fluid-coloured panel whose blue-pixel count grows with the fill, vs a
 #     stone control in the same conditions. SELFTEST_RENDER=1 flips L.
+#  M  use_energy=false (config relaunch): fill-to-full every tick — a pump
+#     that was never charged reads exactly 32000 FE pre-drain, drains a
+#     stacked column with no charge, and its sampled buffer stays inside the
+#     derived [31900, 32000] refill bounds. SELFTEST_USEENERGY=1 flips M.
 #
 # SELFTEST=1 flips phase A's assertions (the cell must be stone; the buffer
 # must drop 500 -> 400 FE) so the run MUST fail, proving the scenario can fail.
@@ -128,6 +132,8 @@ info() { # info X Y Z
 tank_fluid() { info "$1" "$2" "$3" | sed -n 's/.*, \(.*\) \([0-9][0-9]*\) \/ \([0-9][0-9]*\) mB.*/\1/p'; }
 tank_amount() { info "$1" "$2" "$3" | sed -n 's/.*, \(.*\) \([0-9][0-9]*\) \/ \([0-9][0-9]*\) mB.*/\2/p'; }
 energy_amount() { info "$1" "$2" "$3" | sed -n 's/.*, energy \([0-9][0-9]*\) \/ \([0-9][0-9]*\) FE.*/\1/p'; }
+# One rapid info sample (1-tick spacing; newest chat line wins).
+energy_once() { say "rangedpumps info $1 $2 $3"; ctl wait 1 >/dev/null; ctl messages 10 | jq -r '.chat[]' | grep 'Ranged Pump:' | tail -1 | sed -n 's/.*, energy \([0-9][0-9]*\) \/ [0-9][0-9]* FE.*/\1/p'; }
 # Charge a pump's buffer through its saved compound (the default energy
 # provider's `energy` int), the harness setter for the FE phases.
 merge_energy() { # merge_energy X Y Z FE
@@ -452,6 +458,54 @@ else
     [ "$k_scany" = "101" ] || fail "configured speed 64 scan y=$k_scany after ~24 ticks, expected 101 (first column only)"
 fi
 
+echo "== M: use_energy=false fills to full every tick (config relaunch) =="
+ctl quit >/dev/null 2>&1 || true
+sleep 2
+cfg_found=0
+for cfg in $(find "$SCRATCH" -name 'rangedpumps-server.toml'); do
+    cfg_found=1
+    sed -i 's/^range = .*/range = 64/' "$cfg"
+    sed -i 's/^speed = .*/speed = 8/' "$cfg"
+    if grep -q '^use_energy' "$cfg"; then
+        sed -i 's/^use_energy = .*/use_energy = false/' "$cfg"
+    else
+        echo 'use_energy = false' >> "$cfg"
+    fi
+    echo "  edited $cfg:"; grep -E '^(range|speed|use_energy)' "$cfg" || true
+done
+[ "$cfg_found" = 1 ] || fail "no rangedpumps-server.toml under $SCRATCH for the use_energy edit"
+launch
+MX=$((X0 + 40))
+end_set "$MX" "$PUMP_Y" 0 rangedpumps:pump
+for DY in 99 98 97 96; do
+    end_set "$MX" "$DY" 0 minecraft:water
+done
+ctl wait 2 >/dev/null
+m_pre=$(energy_once "$MX" "$PUMP_Y" 0)
+echo "  pre-drain buffer (never charged): $m_pre FE"
+if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_USEENERGY:-0}" = 1 ]; then
+    echo "(selftest: the filled buffer must still read 0)"
+    [ "$m_pre" = "0" ] || fail "SELFTEST: expected buffer '0', observed '$m_pre' — the useEnergy assertion is alive"
+else
+    [ "$m_pre" = "32000" ] || fail "use_energy=false pre-drain buffer is $m_pre FE, expected exactly 32000 (filled)"
+fi
+m_min=32000; m_max=0
+for _i in $(seq 1 24); do
+    v=$(energy_once "$MX" "$PUMP_Y" 0)
+    if [ -n "$v" ]; then
+        [ "$v" -lt "$m_min" ] && m_min=$v
+        [ "$v" -gt "$m_max" ] && m_max=$v
+    fi
+    ctl wait 1 >/dev/null
+done
+ctl wait 40 >/dev/null
+m_tank=$(tank_amount "$MX" "$PUMP_Y" 0)
+m_c100=$(block_name "$MX" 99 0); m_c99=$(block_name "$MX" 98 0); m_c98=$(block_name "$MX" 97 0); m_c97=$(block_name "$MX" 96 0)
+echo "  stacked cells -> $m_c100 $m_c99 $m_c98 $m_c97; tank $m_tank mB; sampled energy min=$m_min max=$m_max over 24 samples"
+[ "$m_c100" = "minecraft:stone" ] && [ "$m_c99" = "minecraft:stone" ] && [ "$m_c98" = "minecraft:stone" ] && [ "$m_c97" = "minecraft:stone" ] || fail "stacked sources not all drained to stone: $m_c100 $m_c99 $m_c98 $m_c97"
+[ "$m_tank" = "4000" ] || fail "use_energy=false pump tank holds $m_tank mB, expected 4000 (four drains, no charge)"
+[ "$m_min" -ge 31900 ] && [ "$m_max" = "32000" ] || fail "energy window min=$m_min max=$m_max outside derived refill bounds [31900, 32000]"
+
 echo "== L: the tank gauge renders (offscreen relaunch) =="
 # Rigs are placed and merged below in THIS (headless) session; the single
 # offscreen launch afterwards loads them from disk for the shots. (One
@@ -486,7 +540,14 @@ aim_gauge() { # aim_gauge X — tp-with-rotation, VERIFIED by position readback:
 shot_counted() { # shot_counted X PNG MIN MODE(max|min)
     aim_gauge "$1"
     local best=-1 out _try
-    for _try in 1 2 3 4; do
+    # Poll with a fresh in-section remesh toggle per attempt: submit geometry
+    # bakes at section mesh time and panel presence varies per mesh (measured
+    # leases 1-25: same rig/state renders in some meshes, not others), so a
+    # charged rig may need several remeshes before its panel bakes in.
+    for _try in 1 2 3 4 5 6 7 8 9 10; do
+        end_set $(( $1 - 1 )) 105 2 minecraft:stone >/dev/null 2>&1 || true
+        ctl wait 10 >/dev/null 2>&1 || true
+        end_set $(( $1 - 1 )) 105 2 minecraft:air >/dev/null 2>&1 || true
         ctl wait 200 >/dev/null
         for _shot in 1 2 3; do
             ctl screenshot "$2" >/dev/null 2>&1 && break
@@ -513,6 +574,7 @@ LX0=$((X0 + 40))
 LX1=$((X0 + 44))
 LX2=$((X0 + 48))
 SX=$((X0 + 52))
+end_set "$LX0" "$PUMP_Y" 0 minecraft:air
 end_set "$LX0" "$PUMP_Y" 0 rangedpumps:pump
 end_set "$LX1" "$PUMP_Y" 0 rangedpumps:pump
 merge_tank "$LX1" "$PUMP_Y" 0 16000
@@ -564,4 +626,4 @@ else
     [ "$l_stone" -lt "$l_half" ] || fail "stone control blue=$l_stone not below half=$l_half (scene artefact, not the gauge)"
 fi
 
-echo "PASS: a still water source under a pump became stone and filled its tank with one bucket, a cauldron beside it took that bucket, a pump over air, a waterlogged stair and a source outside a range-0 ring all stayed empty, /rangedpumps range re-scanned with the new maximum, a pump on the lowest buildable layer (range 1024, 4,206,601 columns) reported its scan done with the server still ticking, an unpowered pump left its source standing water with an empty tank in the energy state, a 50 FE pump drained once and clamped its buffer to 0 FE, a signalled FE-charged pump left its source standing water with its buffer untouched in the redstone state until the signal was removed, the server config defaults (range 64, speed 8) held with no file while range=3/speed=64 across a relaunch moved the reported maximum and froze the cadence on the first column, and offscreen the tank gauge panel grew with the fill (empty/half/full blue counts ordered, stone control below half)"
+echo "PASS: a still water source under a pump became stone and filled its tank with one bucket, a cauldron beside it took that bucket, a pump over air, a waterlogged stair and a source outside a range-0 ring all stayed empty, /rangedpumps range re-scanned with the new maximum, a pump on the lowest buildable layer (range 1024, 4,206,601 columns) reported its scan done with the server still ticking, an unpowered pump left its source standing water with an empty tank in the energy state, a 50 FE pump drained once and clamped its buffer to 0 FE, a signalled FE-charged pump left its source standing water with its buffer untouched in the redstone state until the signal was removed, the server config defaults (range 64, speed 8) held with no file while range=3/speed=64 across a relaunch moved the reported maximum and froze the cadence on the first column, offscreen the tank gauge panel grew with the fill (empty/half/full blue counts ordered, stone control below half), and with use_energy=false an uncharged pump read exactly 32000 FE before draining a stacked column to 4000 mB with its sampled buffer inside the derived [31900, 32000] refill bounds"

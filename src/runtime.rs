@@ -36,6 +36,13 @@ pub fn tank_gauge(amount: i32) -> f32 {
     amount.clamp(0, TANK_CAPACITY) as f32 / TANK_CAPACITY as f32
 }
 
+/// The gauge panel's box in block-local coordinates (front face slab): x/z are
+/// fixed, the top rises from 0.08 (empty) to 0.92 (full) with the fill.
+pub fn gauge_box(amount: i32) -> ([f32; 3], [f32; 3]) {
+    let top = 0.08 + 0.84 * tank_gauge(amount);
+    ([0.42, 0.08, 1.0], [0.58, top, 1.05])
+}
+
 /// The saved state of one pump's scan (upstream `range`, `columnIndex`,
 /// `currentPos`). `range` starts at -1, which names the single column below
 /// the pump.
@@ -298,7 +305,7 @@ impl PumpState {
 }
 
 /// The server settings this slice carries (upstream `ServerConfig` subset:
-/// `range` and `speed`, the keys a BE tick reads every move).
+/// `range`, `speed` and `useEnergy`, the keys a BE tick reads).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Upstream `range` (0..=1024, default 64): the ring radius a fresh pump
@@ -307,6 +314,9 @@ pub struct ServerConfig {
     /// Upstream `speed` (0..=1024, default 8): ticks per scan move; 0 moves
     /// every tick.
     pub speed: u32,
+    /// Upstream `useEnergy` (default true): when false the buffer is filled to
+    /// capacity at the start of every tick and the pump runs ungated.
+    pub use_energy: bool,
 }
 
 impl Default for ServerConfig {
@@ -314,7 +324,18 @@ impl Default for ServerConfig {
         Self {
             range: DEFAULT_RANGE,
             speed: SPEED_TICKS,
+            use_energy: true,
         }
+    }
+}
+
+/// The buffer amount a tick starts from: upstream fills to full before the
+/// drain gate when energy is disabled, so a disabled pump always starts full.
+pub fn energy_at_tick_start(amount: i32, use_energy: bool) -> i32 {
+    if use_energy {
+        amount.clamp(0, ENERGY_CAPACITY)
+    } else {
+        ENERGY_CAPACITY
     }
 }
 
@@ -342,6 +363,12 @@ pub fn parse_config(text: &str) -> ServerConfig {
                     config.speed = value.clamp(0, i64::from(MAX_RANGE)) as u32;
                 }
             }
+            // Upstream's key spelling plus this file's snake_case one.
+            "use_energy" | "useEnergy" => {
+                if let Ok(value) = value.parse::<bool>() {
+                    config.use_energy = value;
+                }
+            }
             _ => {}
         }
     }
@@ -356,8 +383,10 @@ pub fn format_config(config: &ServerConfig) -> String {
          # The ring radius a fresh pump scans to (0-1024).\n\
          range = {}\n\
          # Ticks per scan move (0-1024; 0 moves every tick).\n\
-         speed = {}\n",
-        config.range, config.speed
+         speed = {}\n\
+         # Whether the pump uses energy to work (upstream useEnergy).\n\
+         use_energy = {}\n",
+        config.range, config.speed, config.use_energy
     )
 }
 
@@ -730,11 +759,40 @@ mod tests {
         let config = ServerConfig {
             range: 3,
             speed: 64,
+            use_energy: false,
         };
         let text = format_config(&config);
         assert!(text.contains("range = 3"), "formatted config:\n{text}");
         assert!(text.contains("speed = 64"), "formatted config:\n{text}");
+        assert!(
+            text.contains("use_energy = false"),
+            "formatted config:\n{text}"
+        );
         assert_eq!(parse_config(&text), config);
+    }
+
+    #[test]
+    fn use_energy_defaults_on_and_parses_both_spellings() {
+        assert!(ServerConfig::default().use_energy);
+        assert!(!parse_config("use_energy = false\n").use_energy);
+        assert!(!parse_config("useEnergy = false\n").use_energy);
+        assert!(parse_config("use_energy = banana\n").use_energy);
+        assert!(parse_config("").use_energy);
+    }
+
+    #[test]
+    fn disabled_energy_fills_to_full_every_tick() {
+        assert_eq!(energy_at_tick_start(0, false), ENERGY_CAPACITY);
+        assert_eq!(energy_at_tick_start(500, false), ENERGY_CAPACITY);
+        assert_eq!(energy_at_tick_start(31_900, false), ENERGY_CAPACITY);
+    }
+
+    #[test]
+    fn enabled_energy_stands_as_read() {
+        assert_eq!(energy_at_tick_start(500, true), 500);
+        assert_eq!(energy_at_tick_start(0, true), 0);
+        assert_eq!(energy_at_tick_start(-5, true), 0);
+        assert_eq!(energy_at_tick_start(99_999, true), ENERGY_CAPACITY);
     }
 
     #[test]
@@ -751,6 +809,20 @@ mod tests {
         assert_eq!(tank_gauge(TANK_CAPACITY), 1.0);
         assert_eq!(tank_gauge(-5), 0.0);
         assert_eq!(tank_gauge(99_999), 1.0);
+    }
+
+    #[test]
+    fn the_gauge_box_grows_with_the_fill() {
+        let (from0, to0) = gauge_box(0);
+        let (from1, to1) = gauge_box(16_000);
+        let (from2, to2) = gauge_box(TANK_CAPACITY);
+        assert_eq!(from0, [0.42, 0.08, 1.0]);
+        assert_eq!(to0[1], 0.08);
+        assert!((to1[1] - 0.50).abs() < 0.001, "half top {}", to1[1]);
+        assert!((to2[1] - 0.92).abs() < 0.001, "full top {}", to2[1]);
+        assert_eq!(from1[0], from2[0]);
+        assert_eq!(to1[0], to2[0]);
+        assert_eq!(to1[2], to2[2]);
     }
 
     #[test]

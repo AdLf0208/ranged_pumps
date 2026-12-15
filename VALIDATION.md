@@ -1,5 +1,26 @@
 # Validation
 
+## useEnergy config — version 0.2.7 (2026-12-15)
+
+Horizon **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`**, version **0.2.7**. Gate log:
+`ports/_shared/evidence/rangedpumps/useenergy-gate/gate-useenergy.log` (fill-to-full
+cites + sampling-cadence design recorded before measuring).
+
+| Check | Result |
+|---|---|
+| `cargo test` TDD red (forwarded) | fails: no `use_energy` field / `energy_at_tick_start` (`sdk-test-red.log`, `sdk-test-red2.log` for gauge_box) |
+| `cargo test` (forwarded) | **29 passed** — incl. `use_energy_defaults_on_and_parses_both_spellings`, `disabled_energy_fills_to_full_every_tick`, `enabled_energy_stands_as_read`, `the_gauge_box_grows_with_the_fill`; all prior pins green |
+| fmt / clippy (forwarded) | exit 0 / exit 0, 0 warnings |
+| `cargo horizon-mod build` x2 (forwarded) | byte-identical (`cmp` clean) |
+| `rangedpumps.hmod` | **33,284 B**, SHA-256 `9d8d501cb765aef7a0735938ecd66909ac70e40f876ad8bf7d81e19a22f2b3a2`, 20 entries (0.2.6: 32,496 B `8ebce3cb…`) |
+| check / fits (forwarded) | 364 API items "Made for 7ec3f5b"; fits full-hash made for |
+| verify-sdk-package | 1/1 verified; runtime `8d1f4f46…` (0.2.6 `246fc8c3…` + use_energy rules + gauge_box, recorded) |
+| launcher build | released 0.2.110 primary EXIT:0 both leases (no override needed); forwarded attempt EXIT:7 logged (far-side nightly gap) |
+| e2e PASS (game `native-7ec3f5b-36c82b5897c7`) | **PASS + EXIT:0** — M: pre-drain buffer exactly **32000 FE** with no charge ever merged; stacked cells all stone, tank **4000 mB**, sampled energy min=32000 max=32000 inside derived [31900,32000] bounds (drain-window lease read 31900 exactly); A–L green same run (gauge empty=0 half=420 full=2625 stone=0 this lease, vision-read) |
+| e2e SELFTEST_USEENERGY=1 | **FAIL + EXIT:1** — `expected buffer '0', observed '32000'` |
+| e2e SELFTEST / REDSTONE / CONFIG / RENDER / CONTROL | FAIL + EXIT:1 each (FE flip / redstone flip / config flip / gauge flip / unknown item) |
+| gates | check-slice exit 0; check-e2e-logs both forms exit 0 (93 / 31 logs ok) |
+
 ## BE tank gauge — version 0.2.6 (2026-12-14/15)
 
 Horizon **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`**, version **0.2.6**. Gate log:

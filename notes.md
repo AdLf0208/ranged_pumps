@@ -684,6 +684,69 @@ list and the next slice is a re-verification at the next campaign pin.
 
 Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
 
+## useEnergy config completion (0.2.7, 2026-12-15)
+
+Gate log first: `ports/_shared/evidence/rangedpumps/useenergy-gate/gate-useenergy.log`
+(upstream clone read @ 13da16f, then deleted). Upstream: `ServerConfig.java:35`
+`useEnergy` define **true**; `PumpBlockEntity.java:83` tick calls
+`fillWithEnergyIfEnergyUsageIsDisabled()` before the drain gate; `:131-142` that
+fill tops the buffer to full capacity every tick when disabled; `:158` drain
+costs 100; `:182` move cost 0. Landed surfaces reused: server config route
+(0.2.5), BE `energy` int + info energy segment (0.2.3). Deterministic cadence
+designed BEFORE measuring (gate log): tick-start fill makes the post-tick
+buffer 32000 on non-drain ticks and 31900 on drain ticks — never outside
+[31900, 32000] while draining/refilling; pre-drain sample is exactly 32000.
+
+Landed (TDD red forwarded first; 29 tests): `ServerConfig.use_energy` (default
+true; both `use_energy` and upstream `useEnergy` spellings parse), `format_config`
+writes it, pure `energy_at_tick_start(amount, use_energy)` (fill-to-full vs
+clamped stand). Glue: tick start fills via that rule and writes the topped-up
+buffer when disabled; drain charge unchanged. Runtime sha256 `246fc8c3…` (0.2.6)
+-> `8d1f4f46…` (recorded). Scope: useEnergy only; tank/energy capacities,
+per-move/per-drain costs and replacement block remain constants at upstream
+defaults (gap 4 rest, formally open but inert).
+
+Proof (game `native-7ec3f5b-36c82b5897c7` built by released launcher 0.2.110 —
+primary path, no override needed; forwarded attempt EXIT:7 logged):
+phase M (own config relaunch: range=64, speed=8, use_energy=false appended to
+the game-written file): pre-drain buffer with NO charge ever merged read
+**exactly 32000 FE**; stacked column (99..96) all drained to stone, tank
+**4000 mB**; 24 rapid samples (1-tick spacing) all inside derived bounds
+(min=32000 max=32000 over the settled window; drain-window samples in earlier
+leases read the 31900 post-drain tick exactly). True-mode control in the same
+run: phase A merged 500 -> drain -> exactly 400 (no refill), distinct.
+SELFTEST_USEENERGY=1 flips the pre-drain assert: FAIL naming observed `32000`
+EXIT:1. Legs A–L green same run (gauge counts empty=0 half=420 full=2625
+stone=0 this lease; vision-read shots agree). Logs in
+`repin-7ec3f5b/e2e*.log` (0.2.6 legs kept as `e2e-0.2.6*.log`; labelled verdict
+recaps appended after the runs; screenshots in `berender-gate/shots/`).
+
+Coverage: gap 4 **closed for useEnergy**; remaining gap-4 items are the
+upstream-default constants above (tank capacity, energy capacity/costs,
+replacement block) — recorded, not configurable. Gap 5 resolved last slice.
+All other gaps from the SDK migration list stand as recorded (per-block range
+deviation, no pickaxe tag in jar, JavaString/ModFluidTanks API notes).
+
+Changelog (0.2.7). The `useEnergy` server setting landed: with
+`use_energy = false` the pump buffer fills to full every tick and the pump
+runs ungated (draining with no charge, buffer oscillating only inside the
+derived 31900-32000 refill window); the default true keeps the 0.2.3 gating
+exactly. The config file gains the key at its upstream default.
+
+**Publishable: yes** (orchestrator publishes as an Update; this slice does not
+publish). Gates fresh: check-slice exit 0; check-e2e-logs both forms exit 0
+(93 / 31 logs); verify-sdk-package 1/1.
+
+### Next slice
+
+The port is complete against its own gap list: scan/drain/tank/output, FE
+gating + fill mode, redstone pause, server config (range/speed/useEnergy),
+tank gauge, commands and readout are all landed and proven in-game. Next work
+is re-verification at the next campaign pin (repin audit + full ladder + A–M
+re-proof on new bytes), triggered by the pin watch, not by new features here.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
 ## Upstream source analysis
 
 - Repository: <https://github.com/refinedmods/rangedpumps> (MIT), commit

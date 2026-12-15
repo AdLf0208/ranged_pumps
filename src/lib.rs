@@ -17,15 +17,16 @@ use mod_api::{
     self, BlockEntityPart, BlockEntityRef, BlockEntitySubmitEvent, BlockEntityTickEvent,
     BlockEntityTicksEvent, BlockPart, BlockUpdateFlags, Capability, ClientHost, Command,
     CommandArgumentValue, Compound, Config as ModConfig, ConfigFile, ConfigKind,
-    ConfigLoadingEvent, ConfigReloadingEvent, Direction, FLUIDS, Flow, FluidResource, FluidStack,
-    Hooks, HostSide, HostTransaction, InteractionResult, LevelRef, ModEnergyBuffer, ModFluidTanks,
-    RegisterCommandsEvent, RegisterConfigsEvent, Registrar, RegistrationContext, ResourceHandler,
-    RunModCommandEvent, ServerHost, Tag, Text, UseWithoutItemEvent,
+    ConfigLoadingEvent, ConfigReloadingEvent, CubeFace, Direction, FLUIDS, Flow, FluidResource,
+    FluidStack, Hooks, HostSide, HostTransaction, InteractionResult, LevelRef, ModEnergyBuffer,
+    ModFluidTanks, RegisterCommandsEvent, RegisterConfigsEvent, Registrar, RegistrationContext,
+    ResourceHandler, RunModCommandEvent, ServerHost, Tag, Text, UseWithoutItemEvent,
 };
 
 use runtime::{
     ENERGY_CAPACITY, MAX_RANGE, Pos, PumpState, Scan, ServerConfig, TANK_CAPACITY, Tank,
-    energy_after_drain, format_config, move_period, parse_config, source_fluid, tank_gauge,
+    energy_after_drain, energy_at_tick_start, format_config, gauge_box, move_period, parse_config,
+    source_fluid,
 };
 
 /// The server settings file (`config/rangedpumps-server.toml`, NeoForge's
@@ -330,7 +331,12 @@ fn pump_tick(
     // Upstream drains only from the WORKING state: a neighbour signal is the
     // REDSTONE state and an empty buffer the ENERGY state; both freeze the scan
     // (the fluid push below still runs every tick).
-    let energy = read_energy(&event.entity.nbt);
+    // Upstream fill-to-full: with `useEnergy` off the buffer tops up before the
+    // drain gate every tick, so the gate below always sees a full buffer.
+    let energy = energy_at_tick_start(read_energy(&event.entity.nbt), config.use_energy);
+    if !config.use_energy {
+        write_energy(&mut event.entity.nbt, energy);
+    }
     let signal = level.has_neighbor_signal(&*host, pos);
     if !signal
         && energy > 0
@@ -429,28 +435,26 @@ impl BlockEntityPart for Pump {
 
     /// The tank gauge (port-added presentation; upstream renders nothing dynamic):
     /// a fluid-coloured panel on the front face whose height is the tank's fill
-    /// fraction. An empty tank draws nothing — the carried cube model shows.
-    fn block_entity_submit(&self, host: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
+    /// fraction, drawn as an explicit box (pose scaling a block model proved
+    /// not to vary its height; the box coordinates are the height).
+    /// An empty tank draws nothing — the carried cube model shows.
+    fn block_entity_submit(&self, _host: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
         let tank = read_tank(&event.entity.nbt);
-        let level = tank_gauge(tank.amount);
-        if level <= 0.0 {
+        if tank.amount <= 0 {
             return;
         }
-        let block_id = if tank.fluid.as_deref() == Some("minecraft:lava") {
-            "minecraft:orange_concrete"
+        let sprite = if tank.fluid.as_deref() == Some("minecraft:lava") {
+            "minecraft:block/orange_concrete"
         } else {
-            "minecraft:blue_concrete"
+            "minecraft:block/blue_concrete"
         };
-        let Some(key) = host.block_key(block_id) else {
-            return;
-        };
+        let (from, to) = gauge_box(tank.amount);
+        let face = CubeFace::new(sprite);
         event.draw.push();
         // Full-bright light (sky 15 << 4 | block 15 << 12): the End face sits in
         // dim light where concrete texels fall near any counting threshold.
         event.draw.set_light(0xFFF0);
-        event.draw.translate([0.42, 0.08, 1.0]);
-        event.draw.scale([0.16, 0.84 * level, 0.05]);
-        let _ = event.draw.block(key, &[]);
+        let _ = event.draw.cube(from, to, [Some(face); 6], 0x00FF_FFFF);
         event.draw.pop();
     }
 }
