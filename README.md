@@ -10,7 +10,7 @@ the tank into adjacent fluid handlers.
 - Format: the **SDK layout** (mod API 0.2, launcher ≥ 0.2.70): one flat
   `rangedpumps.hmod` — `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` +
   `data/`.
-- SDK: nightly **`0b14f8acfd97fa2c750e42795249dcc981178ca4`**, mixins
+- SDK: Horizon **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`**, mixins
   **`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`**, game 26.3.
 - Class/tier: `content` / `machines`; approach per
   `horizon/docs/modpacks.md` (block entity + fluid capability + tick, not a
