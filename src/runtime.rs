@@ -23,11 +23,15 @@ pub const BUCKET: i32 = 1_000;
 pub const ENERGY_CAPACITY: i32 = 32_000;
 /// Upstream `energyUsagePerDrain`: FE taken from the buffer per drained source.
 pub const ENERGY_PER_DRAIN: i32 = 100;
+/// Upstream `energyUsagePerMove`: FE taken per scan move (its default is 0).
+pub const ENERGY_PER_MOVE: i32 = 0;
+/// Upstream `blockIdToReplaceLiquidsWith` default.
+pub const REPLACE_WITH_DEFAULT: &str = "minecraft:stone";
 
-/// The buffer after one drain's charge (upstream `internalExtract(energyUsagePerDrain)`:
-/// what is stored, the charge, never below zero).
-pub fn energy_after_drain(amount: i32) -> i32 {
-    amount.saturating_sub(ENERGY_PER_DRAIN).max(0)
+/// The buffer after one charge (upstream `internalExtract`: what is stored, the
+/// charge, never below zero).
+pub fn energy_after_cost(amount: i32, cost: i32) -> i32 {
+    amount.saturating_sub(cost.max(0)).max(0)
 }
 
 /// The tank gauge's fill fraction for the render submit: amount over capacity,
@@ -304,9 +308,10 @@ impl PumpState {
     }
 }
 
-/// The server settings this slice carries (upstream `ServerConfig` subset:
-/// `range`, `speed` and `useEnergy`, the keys a BE tick reads).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The server settings this slice carries (upstream `ServerConfig` subset: the
+/// keys a BE tick or the drain path reads; the tank and energy capacities are
+/// declared at mod load, before a world's config exists, so they stay fixed).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Upstream `range` (0..=1024, default 64): the ring radius a fresh pump
     /// scans to; a per-pump `/rangedpumps range` still overrides per block.
@@ -317,6 +322,17 @@ pub struct ServerConfig {
     /// Upstream `useEnergy` (default true): when false the buffer is filled to
     /// capacity at the start of every tick and the pump runs ungated.
     pub use_energy: bool,
+    /// Upstream `energyUsagePerDrain` (0..=i32::MAX, default 100): FE taken per
+    /// drained source.
+    pub energy_per_drain: i32,
+    /// Upstream `energyUsagePerMove` (0..=i32::MAX, default 0): FE taken per
+    /// scan move.
+    pub energy_per_move: i32,
+    /// Upstream `replaceLiquidWithBlock` (default true): replace a drained
+    /// source with `replace_block`, else leave air.
+    pub replace_liquid_with_block: bool,
+    /// Upstream `blockIdToReplaceLiquidsWith` (default `minecraft:stone`).
+    pub replace_block: String,
 }
 
 impl Default for ServerConfig {
@@ -325,7 +341,21 @@ impl Default for ServerConfig {
             range: DEFAULT_RANGE,
             speed: SPEED_TICKS,
             use_energy: true,
+            energy_per_drain: ENERGY_PER_DRAIN,
+            energy_per_move: ENERGY_PER_MOVE,
+            replace_liquid_with_block: true,
+            replace_block: REPLACE_WITH_DEFAULT.to_owned(),
         }
+    }
+}
+
+/// Upstream `tryReplaceLiquidWithBlock`: the block id a drained source is
+/// replaced with, or `None` when replacement is off (the source stays air).
+pub fn replacement_block(config: &ServerConfig) -> Option<&str> {
+    if config.replace_liquid_with_block {
+        Some(config.replace_block.as_str())
+    } else {
+        None
     }
 }
 
@@ -369,6 +399,27 @@ pub fn parse_config(text: &str) -> ServerConfig {
                     config.use_energy = value;
                 }
             }
+            "energy_per_drain" | "energyUsagePerDrain" => {
+                if let Ok(value) = value.parse::<i64>() {
+                    config.energy_per_drain = value.clamp(0, i64::from(i32::MAX)) as i32;
+                }
+            }
+            "energy_per_move" | "energyUsagePerMove" => {
+                if let Ok(value) = value.parse::<i64>() {
+                    config.energy_per_move = value.clamp(0, i64::from(i32::MAX)) as i32;
+                }
+            }
+            "replace_liquid_with_block" | "replaceLiquidWithBlock" => {
+                if let Ok(value) = value.parse::<bool>() {
+                    config.replace_liquid_with_block = value;
+                }
+            }
+            "replace_block" | "blockIdToReplaceLiquidsWith" => {
+                let value = value.trim_matches('"').trim();
+                if !value.is_empty() {
+                    config.replace_block = value.to_owned();
+                }
+            }
             _ => {}
         }
     }
@@ -385,8 +436,22 @@ pub fn format_config(config: &ServerConfig) -> String {
          # Ticks per scan move (0-1024; 0 moves every tick).\n\
          speed = {}\n\
          # Whether the pump uses energy to work (upstream useEnergy).\n\
-         use_energy = {}\n",
-        config.range, config.speed, config.use_energy
+         use_energy = {}\n\
+         # FE taken per drained source (upstream energyUsagePerDrain).\n\
+         energy_per_drain = {}\n\
+         # FE taken per scan move (upstream energyUsagePerMove).\n\
+         energy_per_move = {}\n\
+         # Replace drained sources with replace_block (upstream replaceLiquidWithBlock).\n\
+         replace_liquid_with_block = {}\n\
+         # The block drained sources are replaced with (upstream blockIdToReplaceLiquidsWith).\n\
+         replace_block = {}\n",
+        config.range,
+        config.speed,
+        config.use_energy,
+        config.energy_per_drain,
+        config.energy_per_move,
+        config.replace_liquid_with_block,
+        config.replace_block
     )
 }
 
@@ -727,11 +792,23 @@ mod tests {
 
     #[test]
     fn one_drain_costs_100_fe_clamped_at_zero() {
-        assert_eq!(energy_after_drain(500), 400);
-        assert_eq!(energy_after_drain(100), 0);
-        assert_eq!(energy_after_drain(50), 0);
-        assert_eq!(energy_after_drain(0), 0);
-        assert_eq!(energy_after_drain(ENERGY_CAPACITY), ENERGY_CAPACITY - 100);
+        assert_eq!(energy_after_cost(500, ENERGY_PER_DRAIN), 400);
+        assert_eq!(energy_after_cost(100, ENERGY_PER_DRAIN), 0);
+        assert_eq!(energy_after_cost(50, ENERGY_PER_DRAIN), 0);
+        assert_eq!(energy_after_cost(0, ENERGY_PER_DRAIN), 0);
+        assert_eq!(
+            energy_after_cost(ENERGY_CAPACITY, ENERGY_PER_DRAIN),
+            ENERGY_CAPACITY - 100
+        );
+    }
+
+    #[test]
+    fn a_configured_cost_is_what_is_charged() {
+        assert_eq!(energy_after_cost(1000, 250), 750);
+        assert_eq!(energy_after_cost(750, 500), 250);
+        assert_eq!(energy_after_cost(100, 500), 0);
+        assert_eq!(energy_after_cost(500, 0), 500);
+        assert_eq!(energy_after_cost(500, -5), 500);
     }
 
     #[test]
@@ -752,6 +829,11 @@ mod tests {
         assert_eq!(clamped.speed, 0);
         assert_eq!(parse_config("range = -1\n").range, 0);
         assert_eq!(parse_config("speed = 99999\n").speed, 1024);
+        assert_eq!(parse_config("energy_per_drain = -5\n").energy_per_drain, 0);
+        assert_eq!(
+            parse_config("energy_per_move = 99999999999\n").energy_per_move,
+            i32::MAX
+        );
     }
 
     #[test]
@@ -760,6 +842,10 @@ mod tests {
             range: 3,
             speed: 64,
             use_energy: false,
+            energy_per_drain: 250,
+            energy_per_move: 500,
+            replace_liquid_with_block: false,
+            replace_block: "minecraft:dirt".to_owned(),
         };
         let text = format_config(&config);
         assert!(text.contains("range = 3"), "formatted config:\n{text}");
@@ -768,7 +854,61 @@ mod tests {
             text.contains("use_energy = false"),
             "formatted config:\n{text}"
         );
+        assert!(
+            text.contains("energy_per_drain = 250"),
+            "formatted config:\n{text}"
+        );
+        assert!(
+            text.contains("replace_block = minecraft:dirt"),
+            "formatted config:\n{text}"
+        );
         assert_eq!(parse_config(&text), config);
+    }
+
+    #[test]
+    fn the_configured_costs_and_replacement_are_read() {
+        let config = parse_config(
+            "energy_per_drain = 250\nenergy_per_move = 500\n\
+             replace_liquid_with_block = false\nreplace_block = \"minecraft:dirt\"\n",
+        );
+        assert_eq!(config.energy_per_drain, 250);
+        assert_eq!(config.energy_per_move, 500);
+        assert!(!config.replace_liquid_with_block);
+        assert_eq!(config.replace_block, "minecraft:dirt");
+        assert_eq!(replacement_block(&config), None);
+        assert_eq!(
+            replacement_block(&ServerConfig::default()),
+            Some("minecraft:stone")
+        );
+        assert_eq!(parse_config("").energy_per_drain, 100);
+        assert_eq!(parse_config("").energy_per_move, 0);
+        assert!(parse_config("").replace_liquid_with_block);
+        assert_eq!(parse_config("").replace_block, "minecraft:stone");
+    }
+
+    #[test]
+    fn the_upstream_key_spellings_are_accepted_too() {
+        let config = parse_config(
+            "energyUsagePerDrain = 250\nenergyUsagePerMove = 500\n\
+             replaceLiquidWithBlock = false\nblockIdToReplaceLiquidsWith = minecraft:dirt\n",
+        );
+        assert_eq!(config.energy_per_drain, 250);
+        assert_eq!(config.energy_per_move, 500);
+        assert!(!config.replace_liquid_with_block);
+        assert_eq!(config.replace_block, "minecraft:dirt");
+    }
+
+    #[test]
+    fn the_config_file_carries_the_upstream_runtime_keys() {
+        let text = format_config(&ServerConfig::default());
+        for key in [
+            "energy_per_drain",
+            "energy_per_move",
+            "replace_liquid_with_block",
+            "replace_block",
+        ] {
+            assert!(text.contains(key), "formatted config lacks {key}:\n{text}");
+        }
     }
 
     #[test]

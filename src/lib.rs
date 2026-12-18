@@ -25,8 +25,8 @@ use mod_api::{
 
 use runtime::{
     ENERGY_CAPACITY, MAX_RANGE, Pos, PumpState, Scan, ServerConfig, TANK_CAPACITY, Tank,
-    energy_after_drain, energy_at_tick_start, format_config, gauge_box, move_period, parse_config,
-    source_fluid,
+    energy_after_cost, energy_at_tick_start, format_config, gauge_box, move_period, parse_config,
+    replacement_block, source_fluid,
 };
 
 /// The server settings file (`config/rangedpumps-server.toml`, NeoForge's
@@ -43,8 +43,6 @@ fn lock(shared: &Shared) -> MutexGuard<'_, ServerConfig> {
 
 /// The block and its item.
 const PUMP: &str = "rangedpumps:pump";
-/// What a drained source is replaced with (upstream `blockIdToReplaceLiquidsWith`).
-const REPLACE_WITH: &str = "minecraft:stone";
 
 // The pump's saved scan and tank, in the shapes the game keeps a mod block entity's compound and
 // its declared tanks in: `range`/`columnIndex`/`currentPos` are upstream's three fields, and the
@@ -261,14 +259,17 @@ fn info_line(nbt: &Compound, pos: Pos, signal: bool, default_range: i32) -> Stri
 }
 
 /// Upstream `drainFluidAt(false)` + `tryReplaceLiquidWithBlock`: air first, then the configured
-/// block (stone by default), so nearby fluid updates see the removal.
-fn replace_source(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) {
+/// block (stone by default; an unknown id leaves air, as upstream's `orElse(null)`), so nearby
+/// fluid updates see the removal.
+fn replace_source(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, config: &ServerConfig) {
     let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
     if let Some(air) = host.block_state_id("minecraft:air") {
         let _ = level.set_block(host, pos, air, flags);
     }
-    if let Some(stone) = host.block_state_id(REPLACE_WITH) {
-        let _ = level.set_block(host, pos, stone, flags);
+    if let Some(id) = replacement_block(config)
+        && let Some(state) = host.block_state_id(id)
+    {
+        let _ = level.set_block(host, pos, state, flags);
     }
 }
 
@@ -337,6 +338,9 @@ fn pump_tick(
     if !config.use_energy {
         write_energy(&mut event.entity.nbt, energy);
     }
+    // FE charged this tick: upstream extracts the move cost on every successful
+    // move and the drain cost after a source is taken; both clamp at zero.
+    let mut spent = 0i32;
     let signal = level.has_neighbor_signal(&*host, pos);
     if !signal
         && energy > 0
@@ -354,27 +358,39 @@ fn pump_tick(
             Some(target) => {
                 let block = level.block(host, target).map(|block| block.id(host));
                 let level_property = level.block_property(host, target, "level");
-                match source_fluid(block.as_deref().unwrap_or(""), level_property.as_deref()) {
-                    None => scan = next,
-                    Some(fluid) => {
-                        let mut tank = read_tank(&event.entity.nbt);
-                        // `insert_bucket` is false when the tank is full or holds another
-                        // fluid; the source stays in the world and the scan waits.
-                        if tank.insert_bucket(fluid) {
-                            write_tank(&mut event.entity.nbt, &tank);
-                            // Upstream `energyUsagePerDrain` (100 FE) leaves the buffer
-                            // on a successful drain; moves cost 0 by upstream default.
-                            write_energy(&mut event.entity.nbt, energy_after_drain(energy));
-                            replace_source(host, level, target);
-                            scan = next;
+                let committed =
+                    match source_fluid(block.as_deref().unwrap_or(""), level_property.as_deref()) {
+                        None => true,
+                        Some(fluid) => {
+                            let mut tank = read_tank(&event.entity.nbt);
+                            // `insert_bucket` is false when the tank is full or holds another
+                            // fluid; the source stays in the world and the scan waits.
+                            if tank.insert_bucket(fluid) {
+                                write_tank(&mut event.entity.nbt, &tank);
+                                // Upstream charges `energyUsagePerDrain` once the source is
+                                // taken; the move's own cost below still applies.
+                                spent = spent.saturating_add(config.energy_per_drain);
+                                replace_source(host, level, target, config);
+                                true
+                            } else {
+                                false
+                            }
                         }
-                    }
+                    };
+                if committed {
+                    scan = next;
+                    // Upstream `energyUsagePerMove` on every successful move
+                    // (0 by default, so this is a no-op out of the box).
+                    spent = spent.saturating_add(config.energy_per_move);
                 }
             }
             // The scan is finished: keep that, or it would start over.
             None => scan = next,
         }
         write_scan(&mut event.entity.nbt, &scan);
+    }
+    if spent > 0 {
+        write_energy(&mut event.entity.nbt, energy_after_cost(energy, spent));
     }
     let tank = read_tank(&event.entity.nbt);
     let moved = push_output(host, level, pos, &tank);
@@ -429,7 +445,7 @@ impl BlockEntityPart for Pump {
     }
 
     fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
-        let config = *lock(&self.config);
+        let config = lock(&self.config).clone();
         pump_tick(host, event, &config);
     }
 

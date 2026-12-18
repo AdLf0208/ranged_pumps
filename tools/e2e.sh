@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# In-game check for Ranged Pumps 0.2.7: the pump drains still sources into its
+# In-game check for Ranged Pumps 0.2.10: the pump drains still sources into its
 # 32-bucket tank, feeds a neighbouring fluid handler, and a pump on the
 # dimension's lowest buildable layer finishes its whole scan instead of walking
 # the ring. Energy gating (upstream `useEnergy`, default true): the pump's
@@ -10,8 +10,8 @@
 # A native SDK package (one flat `.hmod`, api 0.2) is compiled into the game by
 # the launcher, so this script needs a game that CARRIES this port:
 #
-#     ports/tools/launcher-game.sh build rangedpumps
-#     eval "$(ports/tools/launcher-game.sh env rangedpumps)"
+#     ports/tools/gh-slice.sh prepare (hosted) rangedpumps
+#     eval "$(ports/tools/hosted workflow env (gh-slice.sh) rangedpumps)"
 #     GAME=$GAME tools/e2e.sh
 #
 # CONTROL_GAME=<the same Nightly without the package> is the differential: the
@@ -61,6 +61,24 @@
 #     that was never charged reads exactly 32000 FE pre-drain, drains a
 #     stacked column with no charge, and its sampled buffer stays inside the
 #     derived [31900, 32000] refill bounds. SELFTEST_USEENERGY=1 flips M.
+#  N  configured costs and replacement (config relaunch): with
+#     energy_per_drain=250, energy_per_move=500, replace_block=minecraft:dirt
+#     and speed=1024, one move window drains the source directly below:
+#     1000 FE -> 250 FE, the cell becomes dirt, the tank holds one bucket.
+#     SELFTEST_CONFIG2=1 flips N.
+#  O  the carried pump recipe: the ingredients are placed in a crafting
+#     table's 3x3 grid (OPO/LDW/OPO), the result slot must hold
+#     rangedpumps:pump, taking it consumes every ingredient (the two buckets
+#     leave their remainders), and the placed pump drops itself when broken.
+#     SELFTEST_RECIPE=1 flips O (the result must NOT be the pump).
+#  P  the carried zh_cn language: the offscreen launch runs with lang:zh_cn in
+#     the scratch options.txt, so the hotbar name of rangedpumps:pump is the
+#     zh_cn string (one CJK glyph); after `options-set lang en_us` the same
+#     overlay is the en_us string ("Pump"). The name-ink bounding box in a
+#     fixed band around the overlay must be narrower in zh_cn than in en_us.
+#     A missing zh_cn.json falls back to "Pump" and the widths are equal, so
+#     the assertion can fail (proved red before the eight files were carried).
+#     SELFTEST_LOCALE=1 flips P (the zh_cn width must NOT be narrower).
 #
 # SELFTEST=1 flips phase A's assertions (the cell must be stone; the buffer
 # must drop 500 -> 400 FE) so the run MUST fail, proving the scenario can fail.
@@ -68,8 +86,8 @@ set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${RP_DEBUG:-}" ] || set -x
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/rangedpumps
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 CTL=${CTL:-}
 GAME=${GAME:-}
 CONTROL_GAME=${CONTROL_GAME:-}
@@ -88,7 +106,7 @@ MIN_Y=0
 [ -x "$CTL" ] || { echo "missing horizon-ctl: $CTL" >&2; exit 1; }
 [ -n "$GAME" ] || {
     echo "set GAME=<a launcher-built horizon-client carrying this package>" >&2
-    echo "(ports/tools/launcher-game.sh build rangedpumps)" >&2
+    echo "(ports/tools/gh-slice.sh prepare (hosted) rangedpumps)" >&2
     exit 1
 }
 [ -x "$GAME" ] || { echo "missing horizon-client: $GAME" >&2; exit 1; }
@@ -249,6 +267,105 @@ case "$pump_reply" in
 esac
 ctl command "clear @s" >/dev/null
 
+echo "== O: the carried pump recipe crafts and the pump drops itself =="
+# click-slot computes its GUI pixel from the renderer, so this phase needs a
+# renderer: it runs in an offscreen session, then the run returns to headless.
+ctl quit >/dev/null 2>&1 || true
+sleep 2
+launch_offscreen
+OX=$((X0 + 20))
+PX=$((OX + 4))
+end_set "$OX" "$FLOOR" 0 minecraft:crafting_table
+ctl command "execute in minecraft:the_end run tp @s $((OX + 1)).5 101 0.5" >/dev/null
+ctl wait 10 >/dev/null
+ctl command "clear @s" >/dev/null
+ctl give minecraft:obsidian 4 >/dev/null
+ctl give minecraft:iron_pickaxe 2 >/dev/null
+ctl give minecraft:lava_bucket 1 >/dev/null
+ctl give minecraft:water_bucket 1 >/dev/null
+ctl give minecraft:diamond_block 1 >/dev/null
+ctl wait 5 >/dev/null
+ctl interact "$OX" "$FLOOR" 0 >/dev/null || fail "interact with the crafting table failed"
+ctl wait 10 >/dev/null
+ctl menu | jq -c '{screen, station, carried, slots: [.slots[] | {slot, item: .stack.item, count: .stack.count}]}' || fail "ctl menu failed after opening the crafting table"
+# The open menu's slots, as the ids click-slot takes: 100-108 grid, 200 result,
+# 0-8 hotbar, 9-35 inventory.
+menu_slot() { ctl menu | jq -r --arg it "$1" '[.slots[] | select(.stack.item == $it) | .slot] | first // empty'; }
+menu_item() { ctl menu | jq -r --arg s "$1" '[.slots[] | select((.slot | tostring) == $s) | .stack.item] | first // "empty"'; }
+click() { ctl click-slot "$@" >/dev/null || fail "click-slot $* failed"; ctl wait 3 >/dev/null; }
+# The recipe pattern OPO / LDW / OPO: 4 obsidian (corners), 2 iron pickaxes
+# (top and bottom middle), lava bucket, diamond block, water bucket (middle row).
+o_inv=$(menu_slot minecraft:obsidian)
+[ -n "$o_inv" ] || fail "no obsidian in the crafting menu's inventory"
+click "$o_inv"
+for g in 100 102 106 108; do click "$g" right; done
+p_inv=$(menu_slot minecraft:iron_pickaxe)
+[ -n "$p_inv" ] || fail "no iron pickaxe in the crafting menu's inventory"
+# `give 2` may arrive as two single stacks: place one pickaxe per slot from a
+# fresh read each time (a right click with an empty carried stack does nothing).
+for g in 101 107; do
+    p_inv=$(menu_slot minecraft:iron_pickaxe)
+    [ -n "$p_inv" ] || fail "no iron pickaxe left for grid slot $g"
+    click "$p_inv"
+    click "$g" right
+done
+for pair in minecraft:lava_bucket:103 minecraft:diamond_block:104 minecraft:water_bucket:105; do
+    inv=$(menu_slot "${pair%:*}")
+    [ -n "$inv" ] || fail "no ${pair%:*} in the crafting menu's inventory"
+    click "$inv"
+    click "${pair##*:}"
+done
+o_result=$(menu_item 200)
+echo "  crafting grid result slot: $o_result"
+if [ "${SELFTEST_RECIPE:-0}" = 1 ]; then
+    [ "$o_result" != "rangedpumps:pump" ] || fail "SELFTEST: the crafting table produced the pump ($o_result), so the assertion is alive"
+else
+    [ "$o_result" = "rangedpumps:pump" ] || fail "the crafting table shows '$o_result', not rangedpumps:pump (the carried recipe did not load)"
+fi
+click 200
+click 8
+ctl close >/dev/null
+ctl wait 5 >/dev/null
+o_counts=$(ctl inventory | jq -c '.counts')
+echo "  inventory counts after the craft: $o_counts"
+count_of() { printf '%s' "$o_counts" | jq -r --arg it "$1" '.[$it] // 0'; }
+[ "$(count_of rangedpumps:pump)" = "1" ] || fail "the crafted pump is not in the inventory ($o_counts)"
+[ "$(count_of minecraft:obsidian)" = "0" ] || fail "obsidian left after the craft ($o_counts)"
+[ "$(count_of minecraft:iron_pickaxe)" = "0" ] || fail "an iron pickaxe is left after the craft ($o_counts)"
+[ "$(count_of minecraft:lava_bucket)" = "0" ] || fail "the lava bucket is left after the craft ($o_counts)"
+[ "$(count_of minecraft:water_bucket)" = "0" ] || fail "the water bucket is left after the craft ($o_counts)"
+[ "$(count_of minecraft:diamond_block)" = "0" ] || fail "the diamond block is left after the craft ($o_counts)"
+[ "$(count_of minecraft:bucket)" = "2" ] || fail "the two bucket remainders are not in the inventory ($o_counts)"
+# Place the crafted pump and break it in SURVIVAL (a creative break drops
+# nothing): the carried loot table must give it back.
+ctl select rangedpumps:pump >/dev/null
+ctl place "$PX" 101 0 >/dev/null
+ctl wait 5 >/dev/null
+o_placed=$(block_name "$PX" 101 0)
+[ "$o_placed" = "rangedpumps:pump" ] || fail "the crafted pump did not place at $PX,101,0 ($o_placed)"
+ctl command "gamemode survival @s" >/dev/null
+ctl wait 5 >/dev/null
+ctl break "$PX" 101 0 >/dev/null
+ctl wait 5 >/dev/null
+ctl collect 8 >/dev/null
+ctl wait 5 >/dev/null
+ctl command "gamemode creative @s" >/dev/null
+ctl wait 5 >/dev/null
+o_left=$(block_name "$PX" 101 0)
+o_counts=$(ctl inventory | jq -c '.counts')
+echo "  pump broken: cell $o_left; inventory counts $o_counts"
+[ "$o_left" = "minecraft:air" ] || fail "the pump block survived the break ($o_left)"
+[ "$(printf '%s' "$o_counts" | jq -r '.["rangedpumps:pump"] // 0')" = "1" ] || fail "the broken pump did not drop itself ($o_counts)"
+# Leave the arena clean for the later phases, then return to the headless run.
+end_set "$OX" "$FLOOR" 0 minecraft:stone
+ctl command "clear @s" >/dev/null
+ctl command "execute in minecraft:the_end run kill @e[type=!player]" >/dev/null
+ctl wait 5 >/dev/null
+ctl quit >/dev/null 2>&1 || true
+sleep 2
+launch
+arena
+
 echo "== A: a still water source under the pump is drained into the tank =="
 AX=$((X0 + 2))
 end_set "$AX" "$PUMP_Y" 0 rangedpumps:pump
@@ -262,7 +379,7 @@ a_amount=$(tank_amount "$AX" "$PUMP_Y" 0)
 a_energy=$(energy_amount "$AX" "$PUMP_Y" 0)
 echo "  source $AX,$FLOOR,0 -> $a_cell; tank $a_fluid $a_amount mB; energy $a_energy FE"
 if [ "$SELFTEST" = 1 ]; then
-    echo "(selftest: the drained cell must still read 'minecraft:water' and the buffer still 500 FE)"
+    echo "(selftest, must fail) the drained cell must still read 'minecraft:water' and the buffer still 500 FE)"
     [ "$a_energy" = "500" ] || fail "SELFTEST: the pump spent energy ($a_energy FE left of 500), so the assertion is alive"
     [ "$a_cell" = "minecraft:water" ] || fail "SELFTEST: the pump drained the source ($a_cell), so the assertion is alive"
 else
@@ -393,7 +510,7 @@ j_energy=$(energy_amount "$JX" "$PUMP_Y" 0)
 j_state=$(state_word "$JX" "$PUMP_Y" 0)
 echo "  signalled: source $JX,$FLOOR,0 still $j_cell; tank $j_amount mB; energy $j_energy FE; state $j_state"
 if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_REDSTONE:-0}" = 1 ]; then
-    echo "(selftest: the signalled pump must report 'working')"
+    echo "(selftest: must fail) the signalled pump must report 'working')"
     [ "$j_state" = "working" ] || fail "SELFTEST: expected state 'working', observed '$j_state' — the redstone assertion is alive"
 else
     [ "$j_cell" = "minecraft:water" ] || fail "a signalled pump drained the source ($j_cell)"
@@ -451,7 +568,7 @@ k_range=$(echo "$k_line" | sed -n 's/.*range [0-9]* of \([0-9]*\),.*/\1/p')
 k_scany=$(echo "$k_line" | sed -n 's/.*, scan [0-9-]*, \([0-9-]*\), [0-9-]*,.*/\1/p')
 echo "  $k_line"
 if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_CONFIG:-0}" = 1 ]; then
-    echo "(selftest: the configured pump must still report max range 64)"
+    echo "(selftest: must fail) the configured pump must still report max range 64)"
     [ "$k_range" = "64" ] || fail "SELFTEST: expected configured max range '64', observed '$k_range' — the config assertion is alive"
 else
     [ "$k_range" = "3" ] || fail "the configured max range reads $k_range, expected 3: $k_line"
@@ -484,7 +601,7 @@ ctl wait 2 >/dev/null
 m_pre=$(energy_once "$MX" "$PUMP_Y" 0)
 echo "  pre-drain buffer (never charged): $m_pre FE"
 if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_USEENERGY:-0}" = 1 ]; then
-    echo "(selftest: the filled buffer must still read 0)"
+    echo "(selftest: must fail) the filled buffer must still read 0)"
     [ "$m_pre" = "0" ] || fail "SELFTEST: expected buffer '0', observed '$m_pre' — the useEnergy assertion is alive"
 else
     [ "$m_pre" = "32000" ] || fail "use_energy=false pre-drain buffer is $m_pre FE, expected exactly 32000 (filled)"
@@ -506,30 +623,89 @@ echo "  stacked cells -> $m_c100 $m_c99 $m_c98 $m_c97; tank $m_tank mB; sampled 
 [ "$m_tank" = "4000" ] || fail "use_energy=false pump tank holds $m_tank mB, expected 4000 (four drains, no charge)"
 [ "$m_min" -ge 31900 ] && [ "$m_max" = "32000" ] || fail "energy window min=$m_min max=$m_max outside derived refill bounds [31900, 32000]"
 
+echo "== N: configured costs and replacement block (config relaunch) =="
+# Gap-4 rest: energy_per_drain, energy_per_move and the replacement block are
+# read at runtime from the server config (capacities are declared at mod load,
+# before any world's config exists - recorded as blocked). speed 1024 + a
+# ticks reset make exactly ONE scan move happen in the read window, so the
+# buffer arithmetic is deterministic: 1000 - 500 (move) - 250 (drain) = 250.
+ctl quit >/dev/null 2>&1 || true
+sleep 2
+cfg_found=0
+for cfg in $(find "$SCRATCH" -name 'rangedpumps-server.toml'); do
+    cfg_found=1
+    sed -i 's/^range = .*/range = 64/' "$cfg"
+    sed -i 's/^speed = .*/speed = 1024/' "$cfg"
+    sed -i 's/^use_energy = .*/use_energy = true/' "$cfg"
+    for kv in 'energy_per_drain = 250' 'energy_per_move = 500' \
+              'replace_liquid_with_block = true' 'replace_block = minecraft:dirt'; do
+        key=${kv%% = *}
+        if grep -q "^$key" "$cfg"; then
+            sed -i "s#^$key = .*#$kv#" "$cfg"
+        else
+            echo "$kv" >> "$cfg"
+        fi
+    done
+    echo "  edited $cfg:"; grep -E '^(range|speed|use_energy|energy_per_drain|energy_per_move|replace_liquid_with_block|replace_block)' "$cfg" || true
+done
+[ "$cfg_found" = 1 ] || fail "no rangedpumps-server.toml under $SCRATCH for the gap-4 edit"
+launch
+arena
+NX=$((X0 + 60))
+end_set "$NX" "$PUMP_Y" 0 rangedpumps:pump
+end_set "$NX" $((PUMP_Y - 1)) 0 minecraft:water
+# One command so no tick runs between the charge and the counter reset; the
+# pump's next tick is then tick 0 of a 1024-tick period: exactly one move.
+ctl command "execute in minecraft:the_end run data merge block $NX $PUMP_Y 0 {energy:1000,ticks:0}" >/dev/null
+ctl wait 40 >/dev/null
+n_cell=$(block_name "$NX" $((PUMP_Y - 1)) 0)
+n_fluid=$(tank_fluid "$NX" "$PUMP_Y" 0)
+n_amount=$(tank_amount "$NX" "$PUMP_Y" 0)
+n_energy=$(energy_amount "$NX" "$PUMP_Y" 0)
+echo "  source $NX,$((PUMP_Y - 1)),0 -> $n_cell; tank $n_fluid $n_amount mB; energy $n_energy FE"
+if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_CONFIG2:-0}" = 1 ]; then
+    echo "(selftest: must fail) the configured pump must still show the defaults: stone, 900 FE)"
+    [ "$n_energy" = "900" ] || fail "SELFTEST: expected default-cost buffer '900', observed '$n_energy' - the gap-4 assertion is alive"
+    [ "$n_cell" = "minecraft:stone" ] || fail "SELFTEST: expected default replacement 'minecraft:stone', observed '$n_cell' - the gap-4 assertion is alive"
+else
+    [ "$n_cell" = "minecraft:dirt" ] || fail "the configured replacement is '$n_cell', expected minecraft:dirt"
+    [ "$n_energy" = "250" ] || fail "the configured costs left $n_energy FE, expected 250 (1000 - 500 move - 250 drain)"
+fi
+[ "$n_fluid" = "minecraft:water" ] || fail "the configured pump tank holds '$n_fluid', not water"
+[ "$n_amount" = "1000" ] || fail "the configured pump tank holds $n_amount mB, expected one bucket"
+
 echo "== L: the tank gauge renders (offscreen relaunch) =="
 # Rigs are placed and merged below in THIS (headless) session; the single
 # offscreen launch afterwards loads them from disk for the shots. (One
 # offscreen launch per leg: repeated offscreen relaunches proved unstable
 # under concurrent load in lease15.)
-SHOTS=$CLONE/ports/_shared/evidence/rangedpumps/berender-gate/shots
+SHOTS=${SHOT_DIR:-$CLONE/ports/_shared/evidence/rangedpumps/berender-gate/shots}
 mkdir -p "$SHOTS"
 aim_gauge() { # aim_gauge X — tp-with-rotation, VERIFIED by position readback:
     # `look-at` exits 1 intermittently under load (measured leases 19-21) and
-    # teleports without rotation leave stale yaw; piretp itself also fails
-    # intermittently and was silently swallowed by `|| true` (lease23: the
-    # full-rig shot framed the half rig). Camera stands on the floor south of
-    # the rig (eye ~102.6), facing north (yaw 180) pitched ~3° down.
+    # teleports without rotation leave stale yaw; the tp itself also fails
+    # intermittently (lease23). The tolerance is 0.15 blocks, not 1.0: at the
+    # 2.5-block viewing distance a one-block error changes the panel's size by
+    # more than half, and the whole-panel pixel count then reads a close-up as
+    # a fuller tank (hosted runs 2026-12-16 measured half=3611 with its true
+    # count ~420). An aim that cannot be verified fails the run instead of
+    # producing a garbage count. Camera stands on the floor south of the rig
+    # (eye ~102.6), facing north (yaw 180) pitched ~3° down.
     ctl command "execute in minecraft:the_end run kill @e[type=!player]" >/dev/null 2>&1 || true
-    local _try _px
+    local _try _px _pz
     for _try in 1 2 3 4 5; do
         ctl command "execute in minecraft:the_end run tp @s $(( $1 )).5 101 2.5 180 3" >/dev/null 2>&1 || true
         ctl wait 10 >/dev/null 2>&1 || true
         _px=$(ctl state 2>/dev/null | jq -r '.player.position[0] // empty')
-        if [ -n "$_px" ] && awk -v a="$_px" -v b="$(( $1 ))" 'BEGIN{d=a-(b+0.5); if(d<0)d=-d; exit !(d<1.0)}'; then
+        _pz=$(ctl state 2>/dev/null | jq -r '.player.position[2] // empty')
+        if [ -n "$_px" ] && [ -n "$_pz" ] \
+            && awk -v a="$_px" -v b="$(( $1 ))" -v c="$_pz" \
+                'BEGIN{d=a-(b+0.5); if(d<0)d=-d; e=c-2.5; if(e<0)e=-e; exit !(d<0.15 && e<0.15)}'; then
             return 0
         fi
     done
-    echo "  aim_gauge: tp to x=$1 unverified after 5 attempts (last x=$_px)"
+    echo "  aim_gauge: tp to x=$1 z=2.5 unverified after 5 attempts (last x=$_px z=$_pz)" >&2
+    return 1
 }
 # Shoot until the panel reads (or attempts run out WITHOUT re-teleporting:
 # re-teleporting resets chunk-fade visibility, measured leases 10-22, and the
@@ -538,13 +714,15 @@ aim_gauge() { # aim_gauge X — tp-with-rotation, VERIFIED by position readback:
 # from unrendered frames); empty/stone take the MIN (false positives from
 # mis-aimed frames showing a charged neighbour). Assertions unchanged.
 shot_counted() { # shot_counted X PNG MIN MODE(max|min)
-    aim_gauge "$1"
+    # A camera that could not be placed exactly invalidates the frame: report -1
+    # so the ordering assertion fails instead of counting a wrong-aim shot.
+    aim_gauge "$1" || { echo "-1"; return 0; }
     local best=-1 out _try
     # Poll with a fresh in-section remesh toggle per attempt: submit geometry
     # bakes at section mesh time and panel presence varies per mesh (measured
     # leases 1-25: same rig/state renders in some meshes, not others), so a
     # charged rig may need several remeshes before its panel bakes in.
-    for _try in 1 2 3 4 5 6 7 8 9 10; do
+    for _try in $(seq 1 20); do
         end_set $(( $1 - 1 )) 105 2 minecraft:stone >/dev/null 2>&1 || true
         ctl wait 10 >/dev/null 2>&1 || true
         end_set $(( $1 - 1 )) 105 2 minecraft:air >/dev/null 2>&1 || true
@@ -594,6 +772,22 @@ end_set "$SX" "$PUMP_Y" 0 minecraft:stone
 ctl wait 20 >/dev/null
 ctl quit >/dev/null 2>&1 || true
 sleep 2
+# Phase P launches in Chinese: the scratch options.txt carries lang:zh_cn
+# (the exact route the slice names), so the zh frame is guaranteed at startup.
+opt_found=0
+for opt in $(find "$SCRATCH" -maxdepth 2 -name options.txt); do
+    opt_found=1
+    if grep -q '^lang:' "$opt"; then
+        sed -i 's/^lang:.*/lang:zh_cn/' "$opt"
+    else
+        echo 'lang:zh_cn' >> "$opt"
+    fi
+    echo "  options.txt before the locale launch: $(grep -E '^(lang|guiScale):' "$opt" | tr '\n' ' ')"
+done
+if [ "$opt_found" = 0 ]; then
+    echo 'lang:zh_cn' > "$SCRATCH/options.txt"
+    echo "  options.txt created for the locale launch: lang:zh_cn"
+fi
 launch_offscreen
 ctl wait 200 >/dev/null
 # One in-section block toggle forces a remesh so submit re-reads the synced
@@ -610,13 +804,77 @@ done
 ctl command "execute in minecraft:the_end run kill @e[type=!player]" >/dev/null || true
 ctl command "execute in minecraft:the_end run tp @s $((LX0)).5 103.5 2.5" >/dev/null
 ctl wait 400 >/dev/null
+for rig in "$LX0" "$LX1" "$LX2"; do echo "  post-relaunch tank($rig): $(tank_amount "$rig" "$PUMP_Y" 0) mB"; done
+echo "== P: the carried zh_cn language renders in the hotbar name =="
+# The L launch above ran with lang:zh_cn in the scratch options.txt, so the
+# zh frame is guaranteed at startup; the en_us reference is taken after
+# `options-set lang en_us`, which reloads translations synchronously and
+# saves options.txt. A fixed GUI scale makes the overlay band exact: the
+# selected item's name is drawn at guiHeight-45 in creative, the hotbar top
+# at guiHeight-22. The ink bounding box is measured against a name-free
+# baseline; the zh_cn name is one CJK glyph, the en_us one four Latin ones.
+name_width() { # name_width BASE SHOT -> ink bbox width of the hotbar name
+    python3 - "$1" "$2" <<'PY'
+import sys
+from PIL import Image
+base = Image.open(sys.argv[1]).convert("RGB")
+shot = Image.open(sys.argv[2]).convert("RGB")
+w, h = base.size
+x0, x1 = w // 2 - 100, w // 2 + 100
+y0, y1 = h - 105, h - 55
+pb, ps = base.load(), shot.load()
+xs = []
+for y in range(max(0, y0), min(h, y1)):
+    for x in range(max(0, x0), min(w, x1)):
+        rb, gb, bb = pb[x, y]
+        rs, gs, bs = ps[x, y]
+        if abs(rb - rs) + abs(gb - gs) + abs(bb - bs) > 60:
+            xs.append(x)
+print(max(xs) - min(xs) + 1 if xs else 0)
+PY
+}
+p_guiscale=$(ctl options-get guiScale | jq -r '.options.guiScale.value // 0')
+gs_reply=$(ctl options-set guiScale 2 2>&1) || fail "options-set guiScale 2 failed: $gs_reply"
+case "$gs_reply" in
+    *'"value":2'*) ;;
+    *) fail "guiScale did not apply (reply: $gs_reply); the name band assumes scale 2" ;;
+esac
+ctl command "clear @s" >/dev/null
+ctl give rangedpumps:pump 1 >/dev/null
+ctl wait 6 >/dev/null
+ctl select 2 >/dev/null
+ctl wait 12 >/dev/null
+ctl screenshot "$SHOTS/locale-base.png"
+ctl select rangedpumps:pump >/dev/null
+ctl wait 2 >/dev/null
+ctl screenshot "$SHOTS/locale-zh.png"
+lang_reply=$(ctl options-set lang en_us 2>&1) || fail "options-set lang en_us failed: $lang_reply"
+ctl wait 6 >/dev/null
+ctl select 2 >/dev/null
+ctl select rangedpumps:pump >/dev/null
+ctl wait 2 >/dev/null
+ctl screenshot "$SHOTS/locale-en.png"
+p_zh=$(name_width "$SHOTS/locale-base.png" "$SHOTS/locale-zh.png")
+p_en=$(name_width "$SHOTS/locale-base.png" "$SHOTS/locale-en.png")
+echo "  hotbar name ink width: zh_cn=$p_zh en_us=$p_en (options-set: $lang_reply)"
+if [ "${SELFTEST_LOCALE:-0}" = 1 ]; then
+    echo "(selftest: must fail) the zh_cn name must not be narrower than en_us)"
+    [ "$p_zh" -ge "$p_en" ] || fail "SELFTEST: the zh_cn name is narrower ($p_zh < $p_en), so the assertion is alive"
+else
+    [ "$p_zh" -gt 0 ] || fail "no hotbar name ink in the zh_cn frame"
+    [ "$p_en" -gt 0 ] || fail "no hotbar name ink in the en_us frame"
+    [ "$p_zh" -lt "$p_en" ] || fail "the zh_cn name ink width $p_zh is not narrower than en_us $p_en (zh_cn.json missing or not loaded?)"
+fi
+# Leave the later phases the settings they expect: the original GUI scale.
+ctl options-set guiScale "$p_guiscale" >/dev/null 2>&1 || true
+
 l_empty=$(shot_counted "$LX0" "$SHOTS/gauge-empty.png" 0 min)
 l_half=$(shot_counted "$LX1" "$SHOTS/gauge-half.png" 150 max)
 l_full=$(shot_counted "$LX2" "$SHOTS/gauge-full.png" 300 max)
 l_stone=$(shot_counted "$SX" "$SHOTS/control-stone.png" 0 min)
 echo "  blue px (centre crop): empty=$l_empty half=$l_half full=$l_full stone-control=$l_stone (shots in berender-gate/shots/)"
 if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_RENDER:-0}" = 1 ]; then
-    echo "(selftest: the empty gauge must still show the full panel)"
+    echo "(selftest: must fail) the empty gauge must still show the full panel)"
     [ "$l_empty" -ge 300 ] || fail "SELFTEST: empty-gauge blue=$l_empty, expected >= 300 — the render assertion is alive"
 else
     [ "$l_half" -gt "$l_empty" ] || fail "half tank blue=$l_half not greater than empty=$l_empty"
@@ -626,4 +884,5 @@ else
     [ "$l_stone" -lt "$l_half" ] || fail "stone control blue=$l_stone not below half=$l_half (scene artefact, not the gauge)"
 fi
 
-echo "PASS: a still water source under a pump became stone and filled its tank with one bucket, a cauldron beside it took that bucket, a pump over air, a waterlogged stair and a source outside a range-0 ring all stayed empty, /rangedpumps range re-scanned with the new maximum, a pump on the lowest buildable layer (range 1024, 4,206,601 columns) reported its scan done with the server still ticking, an unpowered pump left its source standing water with an empty tank in the energy state, a 50 FE pump drained once and clamped its buffer to 0 FE, a signalled FE-charged pump left its source standing water with its buffer untouched in the redstone state until the signal was removed, the server config defaults (range 64, speed 8) held with no file while range=3/speed=64 across a relaunch moved the reported maximum and froze the cadence on the first column, offscreen the tank gauge panel grew with the fill (empty/half/full blue counts ordered, stone control below half), and with use_energy=false an uncharged pump read exactly 32000 FE before draining a stacked column to 4000 mB with its sampled buffer inside the derived [31900, 32000] refill bounds"
+
+echo "PASS: a still water source under a pump became stone and filled its tank with one bucket, a cauldron beside it took that bucket, a pump over air, a waterlogged stair and a source outside a range-0 ring all stayed empty, /rangedpumps range re-scanned with the new maximum, a pump on the lowest buildable layer (range 1024, 4,206,601 columns) reported its scan done with the server still ticking, an unpowered pump left its source standing water with an empty tank in the energy state, a 50 FE pump drained once and clamped its buffer to 0 FE, a signalled FE-charged pump left its source standing water with its buffer untouched in the redstone state until the signal was removed, the server config defaults (range 64, speed 8) held with no file while range=3/speed=64 across a relaunch moved the reported maximum and froze the cadence on the first column, offscreen the tank gauge panel grew with the fill (empty/half/full blue counts ordered, stone control below half), and with use_energy=false an uncharged pump read exactly 32000 FE before draining a stacked column to 4000 mB with its sampled buffer inside the derived [31900, 32000] refill bounds, and with the configured costs and replacement block (energy_per_drain 250, energy_per_move 500, replace_block minecraft:dirt) one move window drained the source directly below leaving exactly 250 FE of 1000 with the cell replaced by the configured dirt, and the carried pump recipe crafted in a crafting table (OPO/LDW/OPO: every ingredient consumed, the two buckets left their remainders, the result was rangedpumps:pump) with the placed pump dropping itself when broken, and the carried zh_cn language loaded (the pump's hotbar name ink box narrowed from the en_us fallback to the zh_cn glyph)"
